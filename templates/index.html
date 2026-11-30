@@ -1,0 +1,1862 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>YOLO Annotator</title>
+  <style>
+    :root {
+      --bg: #0f1117;
+      --panel: #161a23;
+      --panel-2: #1d2230;
+      --border: #2a3142;
+      --text: #e6e9f0;
+      --muted: #8b95ab;
+      --accent: #5b8cff;
+      --accent-hover: #739eff;
+      --green: #3ddc97;
+      --blue: #5bc0ff;
+      --amber: #f7b955;
+      --red: #ff6b6b;
+      --font: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Ubuntu, sans-serif;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
+
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      height: 100%;
+      width: 100%;
+      overflow: hidden;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--font);
+      font-size: 13px;
+      user-select: none;
+    }
+
+    .app {
+      display: grid;
+      grid-template-rows: 48px 1fr 26px;
+      height: 100vh;
+      width: 100vw;
+    }
+
+    /* Top Toolbar */
+    .toolbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 0 12px;
+      background: var(--panel);
+      border-bottom: 1px solid var(--border);
+      overflow-x: auto;
+    }
+
+    .toolbar-group {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-weight: 700;
+      font-size: 14px;
+      letter-spacing: 0.2px;
+      padding-right: 8px;
+      border-right: 1px solid var(--border);
+    }
+
+    .brand-badge {
+      background: var(--accent);
+      color: #fff;
+      font-size: 11px;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-weight: 700;
+    }
+
+    button, select, input {
+      font-family: inherit;
+      font-size: 12px;
+      color: var(--text);
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 5px 9px;
+      outline: none;
+    }
+
+    button {
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      transition: background 0.12s, border-color 0.12s;
+      white-space: nowrap;
+    }
+
+    button:hover:not(:disabled) {
+      background: #252b3b;
+      border-color: #3b445c;
+    }
+
+    button:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+
+    button.active {
+      background: rgba(91, 140, 255, 0.2);
+      border-color: var(--accent);
+      color: #fff;
+    }
+
+    button.primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #fff;
+      font-weight: 600;
+    }
+
+    button.primary:hover:not(:disabled) {
+      background: var(--accent-hover);
+    }
+
+    button.danger {
+      color: var(--red);
+    }
+
+    .sep {
+      width: 1px;
+      height: 22px;
+      background: var(--border);
+      margin: 0 2px;
+    }
+
+    .progress-pill {
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--muted);
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      padding: 4px 8px;
+      border-radius: 999px;
+    }
+
+    /* Main Workspace */
+    .workspace {
+      display: grid;
+      grid-template-columns: 250px 1fr 290px;
+      min-height: 0;
+    }
+
+    .sidebar {
+      background: var(--panel);
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+    }
+
+    .sidebar-left {
+      border-right: 1px solid var(--border);
+    }
+
+    .sidebar-right {
+      border-left: 1px solid var(--border);
+    }
+
+    .panel-header {
+      padding: 10px 12px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-weight: 600;
+      font-size: 12px;
+      text-transform: uppercase;
+      letter-spacing: 0.5px;
+      color: var(--muted);
+    }
+
+    .filter-bar {
+      padding: 8px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      gap: 6px;
+    }
+
+    .filter-bar input {
+      flex: 1;
+      min-width: 0;
+    }
+
+    .list-scroll {
+      flex: 1;
+      overflow-y: auto;
+      padding: 6px;
+    }
+
+    /* Image Items */
+    .img-item {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 8px;
+      border-radius: 6px;
+      cursor: pointer;
+      border: 1px solid transparent;
+      margin-bottom: 2px;
+    }
+
+    .img-item:hover {
+      background: var(--panel-2);
+    }
+
+    .img-item.active {
+      background: rgba(91, 140, 255, 0.16);
+      border-color: rgba(91, 140, 255, 0.55);
+    }
+
+    .status-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      flex-shrink: 0;
+    }
+    .status-labeled { background: var(--green); }
+    .status-empty { background: var(--blue); }
+    .status-unlabeled { background: #4a5268; }
+
+    .img-name {
+      flex: 1;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      font-family: var(--mono);
+      font-size: 11.5px;
+    }
+
+    .badge-count {
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--muted);
+      background: var(--bg);
+      padding: 1px 6px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+    }
+
+    /* Canvas Stage */
+    .stage {
+      position: relative;
+      background:
+        radial-gradient(circle at 1px 1px, #232836 1px, transparent 0) 0 0 / 20px 20px,
+        #0b0d12;
+      overflow: hidden;
+      min-width: 0;
+      min-height: 0;
+    }
+
+    #canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+      cursor: crosshair;
+    }
+
+    .stage-overlay {
+      position: absolute;
+      left: 12px;
+      top: 12px;
+      display: flex;
+      gap: 8px;
+      pointer-events: none;
+    }
+
+    .hud-chip {
+      background: rgba(22, 26, 35, 0.85);
+      backdrop-filter: blur(4px);
+      border: 1px solid var(--border);
+      padding: 4px 8px;
+      border-radius: 6px;
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--text);
+    }
+
+    .empty-stage {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-direction: column;
+      gap: 8px;
+      color: var(--muted);
+      pointer-events: none;
+    }
+
+    /* Right Sidebar: Classes & Boxes */
+    .section {
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+    }
+
+    .section-classes {
+      flex: 0 0 auto;
+      max-height: 46%;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .section-boxes {
+      flex: 1 1 auto;
+      min-height: 0;
+    }
+
+    .add-class-form {
+      display: flex;
+      gap: 6px;
+      padding: 8px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .add-class-form input {
+      flex: 1;
+      min-width: 0;
+    }
+
+    .class-item {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      padding: 6px 8px;
+      border-radius: 6px;
+      cursor: pointer;
+      border: 1px solid transparent;
+      margin-bottom: 2px;
+    }
+
+    .class-item:hover {
+      background: var(--panel-2);
+    }
+
+    .class-item.active {
+      background: rgba(91, 140, 255, 0.16);
+      border-color: rgba(91, 140, 255, 0.55);
+    }
+
+    .color-swatch {
+      width: 12px;
+      height: 12px;
+      border-radius: 3px;
+      flex-shrink: 0;
+    }
+
+    .class-hotkey {
+      font-family: var(--mono);
+      font-size: 10px;
+      color: var(--muted);
+      width: 14px;
+      text-align: center;
+    }
+
+    .class-name {
+      flex: 1;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      font-weight: 500;
+    }
+
+    .icon-btn {
+      padding: 2px 6px;
+      font-size: 11px;
+      background: transparent;
+      border-color: transparent;
+      color: var(--muted);
+    }
+
+    .icon-btn:hover {
+      background: var(--bg);
+      color: var(--text);
+    }
+
+    .box-item {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 8px;
+      border-radius: 6px;
+      border: 1px solid transparent;
+      cursor: pointer;
+      margin-bottom: 3px;
+    }
+
+    .box-item:hover {
+      background: var(--panel-2);
+    }
+
+    .box-item.active {
+      background: rgba(91, 140, 255, 0.16);
+      border-color: rgba(91, 140, 255, 0.55);
+    }
+
+    .box-meta {
+      flex: 1;
+      min-width: 0;
+    }
+
+    .box-coords {
+      font-family: var(--mono);
+      font-size: 10.5px;
+      color: var(--muted);
+      margin-top: 2px;
+    }
+
+    .box-class-select {
+      width: 100%;
+      padding: 3px 6px;
+      font-size: 12px;
+    }
+
+    /* Footer */
+    .statusbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 12px;
+      background: var(--panel);
+      border-top: 1px solid var(--border);
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--muted);
+    }
+
+    .toast {
+      position: fixed;
+      bottom: 38px;
+      left: 50%;
+      transform: translateX(-50%);
+      background: #1f2535;
+      color: #fff;
+      border: 1px solid var(--border);
+      padding: 8px 14px;
+      border-radius: 8px;
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+      font-size: 12.5px;
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 0.18s;
+      z-index: 100;
+    }
+    .toast.show { opacity: 1; }
+
+    /* Modal */
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(5, 7, 11, 0.72);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      z-index: 50;
+    }
+    .modal-backdrop.open { display: flex; }
+
+    .modal {
+      width: 440px;
+      max-width: 92vw;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 16px;
+      box-shadow: 0 18px 48px rgba(0, 0, 0, 0.55);
+    }
+
+    .modal h3 {
+      margin: 0 0 12px 0;
+      font-size: 15px;
+    }
+
+    .form-row {
+      margin-bottom: 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .form-row label {
+      font-size: 12px;
+      color: var(--muted);
+    }
+
+    .checkbox-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin-bottom: 8px;
+      font-size: 12.5px;
+    }
+
+    .modal-actions {
+      display: flex;
+      justify-content: flex-end;
+      gap: 8px;
+      margin-top: 14px;
+    }
+
+    .shortcut-grid {
+      display: grid;
+      grid-template-columns: 110px 1fr;
+      gap: 6px 12px;
+      font-size: 12px;
+    }
+
+    kbd {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      padding: 2px 6px;
+      font-family: var(--mono);
+      font-size: 11px;
+      display: inline-block;
+    }
+
+    .export-result {
+      margin-top: 10px;
+      padding: 10px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      font-family: var(--mono);
+      font-size: 11px;
+      line-height: 1.5;
+      white-space: pre-wrap;
+      word-break: break-all;
+      display: none;
+    }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <header class="toolbar">
+      <div class="toolbar-group">
+        <div class="brand">
+          <span class="brand-badge">YOLO</span>
+          <span>Annotator</span>
+        </div>
+        <button id="btnPrev" title="Previous image (A / Left)">◀ Prev</button>
+        <button id="btnNext" title="Next image (D / Right)">Next ▶</button>
+        <span class="progress-pill" id="progressPill">0 / 0 labeled</span>
+      </div>
+
+      <div class="toolbar-group">
+        <button id="btnModeDraw" class="active" title="Draw bounding box (W)">Draw (W)</button>
+        <button id="btnModeSelect" title="Select, move & resize boxes (V)">Select (V)</button>
+        <div class="sep"></div>
+        <button id="btnCopyPrev" title="Copy boxes from previous image (C)">Copy Prev (C)</button>
+        <button id="btnMarkEmpty" title="Mark image as empty background (E)">Empty BG (E)</button>
+        <button id="btnClearBoxes" class="danger" title="Clear all boxes (sets unlabeled)">Clear</button>
+        <div class="sep"></div>
+        <button id="btnUndo" title="Undo (Ctrl+Z)">Undo</button>
+        <button id="btnRedo" title="Redo (Ctrl+Y)">Redo</button>
+        <div class="sep"></div>
+        <button id="btnZoomOut" title="Zoom out">-</button>
+        <button id="btnZoomFit" title="Fit to screen (F / 0)">Fit</button>
+        <button id="btnZoomIn" title="Zoom in">+</button>
+        <button id="btnToggleLabels" class="active" title="Toggle box labels (H)">Labels</button>
+      </div>
+
+      <div class="toolbar-group">
+        <label class="checkbox-row" style="margin:0; cursor:pointer;" title="Automatically save annotations when changing images or editing">
+          <input type="checkbox" id="chkAutoSave" checked />
+          <span>Auto-save</span>
+        </label>
+        <button id="btnSave" class="primary" title="Save annotations (Ctrl+S)">Save</button>
+        <button id="btnRescan" title="Rescan workspace for new images">Rescan</button>
+        <button id="btnExport" title="Export train/val YOLO dataset + data.yaml">Export</button>
+        <button id="btnHelp" title="Keyboard shortcuts (?)">?</button>
+      </div>
+    </header>
+
+    <main class="workspace">
+      <aside class="sidebar sidebar-left">
+        <div class="panel-header">
+          <span>Images</span>
+          <span id="imageCountLabel">0</span>
+        </div>
+        <div class="filter-bar">
+          <input type="text" id="searchInput" placeholder="Filter filename..." />
+          <select id="statusFilter" title="Filter by annotation status">
+            <option value="all">All</option>
+            <option value="unlabeled">Unlabeled</option>
+            <option value="labeled">Labeled</option>
+            <option value="empty">Empty BG</option>
+          </select>
+        </div>
+        <div class="list-scroll" id="imageList"></div>
+      </aside>
+
+      <section class="stage" id="stage">
+        <canvas id="canvas"></canvas>
+        <div class="stage-overlay">
+          <div class="hud-chip" id="hudImage">No image</div>
+          <div class="hud-chip" id="hudZoom">100%</div>
+          <div class="hud-chip" id="hudDirty" style="display:none; color: var(--amber);">Unsaved</div>
+        </div>
+        <div class="empty-stage" id="emptyStage" style="display:none;">
+          <div style="font-size:15px; font-weight:600;">No images found</div>
+          <div>Add PNG/JPG images to the folder and click Rescan.</div>
+        </div>
+      </section>
+
+      <aside class="sidebar sidebar-right">
+        <div class="section section-classes">
+          <div class="panel-header">
+            <span>Classes (<span id="classCountLabel">0</span>)</span>
+            <button id="btnLoadCoco" type="button" style="padding:2px 7px; font-size:11px; text-transform:none; letter-spacing:0;" title="Load standard 80 COCO classes and remap matching existing labels">Load COCO 80</button>
+          </div>
+          <form class="add-class-form" id="addClassForm">
+            <input type="text" id="newClassInput" placeholder="Add class (e.g. person)..." />
+            <button type="submit" class="primary">+</button>
+          </form>
+          <div class="filter-bar" style="padding:6px 8px;">
+            <input type="text" id="classFilterInput" placeholder="Filter classes (e.g. cat, 15)..." />
+          </div>
+          <div class="list-scroll" id="classList"></div>
+        </div>
+
+        <div class="section section-boxes">
+          <div class="panel-header">
+            <span>Boxes</span>
+            <span id="boxCountLabel">0</span>
+          </div>
+          <div class="list-scroll" id="boxList"></div>
+        </div>
+      </aside>
+    </main>
+
+    <footer class="statusbar">
+      <span id="statusLeft">Ready</span>
+      <span id="statusRight">Space+Drag / Middle-Drag to pan • Wheel to zoom • Right-click box to select</span>
+    </footer>
+  </div>
+
+  <div class="toast" id="toast"></div>
+
+  <!-- Export Modal -->
+  <div class="modal-backdrop" id="exportModal">
+    <div class="modal">
+      <h3>Export YOLO Dataset</h3>
+      <div class="form-row">
+        <label for="exportDirInput">Output Folder (inside images directory)</label>
+        <input type="text" id="exportDirInput" value="yolo_dataset" />
+      </div>
+      <div class="form-row">
+        <label for="exportValRatio">Validation Split Ratio (0.0 – 0.9)</label>
+        <input type="number" id="exportValRatio" value="0.2" min="0" max="0.9" step="0.05" />
+      </div>
+      <div class="form-row">
+        <label for="exportSeed">Random Seed</label>
+        <input type="number" id="exportSeed" value="42" step="1" />
+      </div>
+      <label class="checkbox-row">
+        <input type="checkbox" id="exportIncludeEmpty" checked />
+        <span>Include Empty BG (negative) images</span>
+      </label>
+      <label class="checkbox-row">
+        <input type="checkbox" id="exportIncludeUnlabeled" />
+        <span>Include Unlabeled images (as empty .txt)</span>
+      </label>
+      <div class="export-result" id="exportResult"></div>
+      <div class="modal-actions">
+        <button id="btnCloseExport">Close</button>
+        <button id="btnRunExport" class="primary">Export Dataset</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Shortcuts Help Modal -->
+  <div class="modal-backdrop" id="helpModal">
+    <div class="modal">
+      <h3>Keyboard &amp; Mouse Shortcuts</h3>
+      <div class="shortcut-grid">
+        <div><kbd>W</kbd></div><div>Draw new bounding box mode</div>
+        <div><kbd>V</kbd></div><div>Select / Move / Resize mode</div>
+        <div><kbd>A</kbd> / <kbd>←</kbd></div><div>Previous image</div>
+        <div><kbd>D</kbd> / <kbd>→</kbd></div><div>Next image</div>
+        <div><kbd>1</kbd> – <kbd>9</kbd></div><div>Select active class (reassigns selected box in Select mode)</div>
+        <div><kbd>C</kbd></div><div>Copy boxes from previous image</div>
+        <div><kbd>E</kbd></div><div>Mark image as Empty Background</div>
+        <div><kbd>Tab</kbd></div><div>Cycle selected box</div>
+        <div><kbd>Del</kbd> / <kbd>⌫</kbd></div><div>Delete selected box</div>
+        <div><kbd>Ctrl+Z</kbd> / <kbd>Y</kbd></div><div>Undo / Redo</div>
+        <div><kbd>Ctrl+S</kbd></div><div>Save annotations now</div>
+        <div><kbd>F</kbd> / <kbd>0</kbd></div><div>Fit image to viewport</div>
+        <div><kbd>H</kbd></div><div>Toggle label overlays</div>
+        <div><kbd>Wheel</kbd></div><div>Zoom at cursor</div>
+        <div><kbd>Space</kbd>+Drag</div><div>Pan canvas (or Middle-mouse drag)</div>
+      </div>
+      <div class="modal-actions">
+        <button id="btnCloseHelp" class="primary">Got it</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    (() => {
+      const PALETTE = [
+        "#5b8cff", "#3ddc97", "#ff6b6b", "#f7b955",
+        "#c084fc", "#22d3ee", "#fb7185", "#a3e635",
+        "#f97316", "#38bdf8", "#e879f9", "#facc15"
+      ];
+
+      const state = {
+        images: [],
+        filteredImages: [],
+        classes: [],
+        activeClassId: 0,
+        currentIndex: -1,
+        currentImage: null,
+        imgElement: null,
+        boxes: [],
+        selectedBoxIdx: -1,
+        mode: "draw", // "draw" | "select"
+        showLabels: true,
+        dirty: false,
+        markEmpty: false,
+        undoStack: [],
+        redoStack: [],
+        scale: 1,
+        offsetX: 0,
+        offsetY: 0,
+        spacePressed: false,
+        drag: null,
+      };
+
+      // DOM elements
+      const canvas = document.getElementById("canvas");
+      const ctx = canvas.getContext("2d");
+      const stage = document.getElementById("stage");
+      const imageListEl = document.getElementById("imageList");
+      const classListEl = document.getElementById("classList");
+      const boxListEl = document.getElementById("boxList");
+      const searchInput = document.getElementById("searchInput");
+      const classFilterInput = document.getElementById("classFilterInput");
+      const statusFilter = document.getElementById("statusFilter");
+      const progressPill = document.getElementById("progressPill");
+      const imageCountLabel = document.getElementById("imageCountLabel");
+      const classCountLabel = document.getElementById("classCountLabel");
+      const boxCountLabel = document.getElementById("boxCountLabel");
+      const hudImage = document.getElementById("hudImage");
+      const hudZoom = document.getElementById("hudZoom");
+      const hudDirty = document.getElementById("hudDirty");
+      const emptyStage = document.getElementById("emptyStage");
+      const statusLeft = document.getElementById("statusLeft");
+      const toastEl = document.getElementById("toast");
+      const chkAutoSave = document.getElementById("chkAutoSave");
+
+      let toastTimer = null;
+      function showToast(msg, ms = 2200) {
+        toastEl.textContent = msg;
+        toastEl.classList.add("show");
+        clearTimeout(toastTimer);
+        toastTimer = setTimeout(() => toastEl.classList.remove("show"), ms);
+      }
+
+      function classColor(cid) {
+        return PALETTE[Math.abs(cid) % PALETTE.length];
+      }
+
+      function hexToRgba(hex, alpha) {
+        const h = hex.replace("#", "");
+        const r = parseInt(h.slice(0, 2), 16);
+        const g = parseInt(h.slice(2, 4), 16);
+        const b = parseInt(h.slice(4, 6), 16);
+        return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+      }
+
+      function cloneBoxes(boxes) {
+        return boxes.map(b => ({ ...b }));
+      }
+
+      function pushHistory() {
+        state.undoStack.push({
+          boxes: cloneBoxes(state.boxes),
+          markEmpty: state.markEmpty,
+        });
+        if (state.undoStack.length > 80) state.undoStack.shift();
+        state.redoStack = [];
+      }
+
+      function setDirty(flag) {
+        state.dirty = flag;
+        hudDirty.style.display = flag ? "inline-block" : "none";
+      }
+
+      async function api(url, opts = {}) {
+        const res = await fetch(url, {
+          headers: { "Content-Type": "application/json" },
+          ...opts,
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          throw new Error(data.error || `HTTP ${res.status}`);
+        }
+        return data;
+      }
+
+      function encodePath(relPath) {
+        return relPath.split("/").map(encodeURIComponent).join("/");
+      }
+
+      // Coordinate conversions
+      function boxToPixels(box) {
+        const w = state.imgElement.naturalWidth;
+        const h = state.imgElement.naturalHeight;
+        const bw = box.w * w;
+        const bh = box.h * h;
+        const x1 = box.xc * w - bw / 2;
+        const y1 = box.yc * h - bh / 2;
+        return { x1, y1, x2: x1 + bw, y2: y1 + bh };
+      }
+
+      function pixelsToBox(classId, x1, y1, x2, y2) {
+        const w = state.imgElement.naturalWidth;
+        const h = state.imgElement.naturalHeight;
+        const nx1 = Math.max(0, Math.min(w, Math.min(x1, x2)));
+        const ny1 = Math.max(0, Math.min(h, Math.min(y1, y2)));
+        const nx2 = Math.max(0, Math.min(w, Math.max(x1, x2)));
+        const ny2 = Math.max(0, Math.min(h, Math.max(y1, y2)));
+        const bw = nx2 - nx1;
+        const bh = ny2 - ny1;
+        return {
+          class_id: classId,
+          xc: (nx1 + nx2) / (2 * w),
+          yc: (ny1 + ny2) / (2 * h),
+          w: bw / w,
+          h: bh / h,
+        };
+      }
+
+      function screenToImage(sx, sy) {
+        return {
+          ix: (sx - state.offsetX) / state.scale,
+          iy: (sy - state.offsetY) / state.scale,
+        };
+      }
+
+      function imageToScreen(ix, iy) {
+        return {
+          sx: ix * state.scale + state.offsetX,
+          sy: iy * state.scale + state.offsetY,
+        };
+      }
+
+      function resizeCanvas() {
+        const rect = stage.getBoundingClientRect();
+        const dpr = window.devicePixelRatio || 1;
+        canvas.width = Math.max(1, Math.floor(rect.width * dpr));
+        canvas.height = Math.max(1, Math.floor(rect.height * dpr));
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        renderCanvas();
+      }
+
+      function fitToScreen() {
+        if (!state.imgElement) return;
+        const rect = stage.getBoundingClientRect();
+        const iw = state.imgElement.naturalWidth;
+        const ih = state.imgElement.naturalHeight;
+        const pad = 28;
+        const availW = Math.max(50, rect.width - pad * 2);
+        const availH = Math.max(50, rect.height - pad * 2);
+        state.scale = Math.min(availW / iw, availH / ih, 4);
+        state.offsetX = (rect.width - iw * state.scale) / 2;
+        state.offsetY = (rect.height - ih * state.scale) / 2;
+        hudZoom.textContent = `${Math.round(state.scale * 100)}%`;
+        renderCanvas();
+      }
+
+      function zoomBy(factor, cx, cy) {
+        if (!state.imgElement) return;
+        const rect = stage.getBoundingClientRect();
+        const px = cx !== undefined ? cx : rect.width / 2;
+        const py = cy !== undefined ? cy : rect.height / 2;
+        const prevScale = state.scale;
+        const nextScale = Math.max(0.1, Math.min(20, prevScale * factor));
+        state.offsetX = px - (px - state.offsetX) * (nextScale / prevScale);
+        state.offsetY = py - (py - state.offsetY) * (nextScale / prevScale);
+        state.scale = nextScale;
+        hudZoom.textContent = `${Math.round(state.scale * 100)}%`;
+        renderCanvas();
+      }
+
+      function getHandlesForBox(box) {
+        const { x1, y1, x2, y2 } = boxToPixels(box);
+        const s1 = imageToScreen(x1, y1);
+        const s2 = imageToScreen(x2, y2);
+        const mx = (s1.sx + s2.sx) / 2;
+        const my = (s1.sy + s2.sy) / 2;
+        return [
+          { id: "nw", x: s1.sx, y: s1.sy, cursor: "nwse-resize" },
+          { id: "n",  x: mx,    y: s1.sy, cursor: "ns-resize" },
+          { id: "ne", x: s2.sx, y: s1.sy, cursor: "nesw-resize" },
+          { id: "e",  x: s2.sx, y: my,    cursor: "ew-resize" },
+          { id: "se", x: s2.sx, y: s2.sy, cursor: "nwse-resize" },
+          { id: "s",  x: mx,    y: s2.sy, cursor: "ns-resize" },
+          { id: "sw", x: s1.sx, y: s2.sy, cursor: "nesw-resize" },
+          { id: "w",  x: s1.sx, y: my,    cursor: "ew-resize" },
+        ];
+      }
+
+      function hitTestHandle(sx, sy) {
+        if (state.selectedBoxIdx < 0 || state.selectedBoxIdx >= state.boxes.length || !state.imgElement) {
+          return null;
+        }
+        const handles = getHandlesForBox(state.boxes[state.selectedBoxIdx]);
+        for (const h of handles) {
+          if (Math.abs(sx - h.x) <= 7 && Math.abs(sy - h.y) <= 7) {
+            return h;
+          }
+        }
+        return null;
+      }
+
+      function hitTestBoxes(ix, iy) {
+        const hits = [];
+        for (let i = state.boxes.length - 1; i >= 0; i--) {
+          const { x1, y1, x2, y2 } = boxToPixels(state.boxes[i]);
+          if (ix >= x1 && ix <= x2 && iy >= y1 && iy <= y2) {
+            hits.push(i);
+          }
+        }
+        return hits;
+      }
+
+      function renderCanvas() {
+        const rect = stage.getBoundingClientRect();
+        ctx.clearRect(0, 0, rect.width, rect.height);
+
+        if (!state.imgElement) return;
+        const iw = state.imgElement.naturalWidth;
+        const ih = state.imgElement.naturalHeight;
+
+        ctx.save();
+        ctx.imageSmoothingEnabled = state.scale < 3;
+        ctx.drawImage(
+          state.imgElement,
+          state.offsetX,
+          state.offsetY,
+          iw * state.scale,
+          ih * state.scale
+        );
+
+        // Draw boxes
+        state.boxes.forEach((box, idx) => {
+          const { x1, y1, x2, y2 } = boxToPixels(box);
+          const p1 = imageToScreen(x1, y1);
+          const p2 = imageToScreen(x2, y2);
+          const w = p2.sx - p1.sx;
+          const h = p2.sy - p1.sy;
+          const color = classColor(box.class_id);
+          const isSelected = idx === state.selectedBoxIdx;
+
+          ctx.fillStyle = hexToRgba(color, isSelected ? 0.24 : 0.13);
+          ctx.fillRect(p1.sx, p1.sy, w, h);
+
+          ctx.lineWidth = isSelected ? 2.5 : 1.75;
+          ctx.strokeStyle = color;
+          ctx.strokeRect(p1.sx, p1.sy, w, h);
+
+          if (state.showLabels) {
+            const cname = state.classes[box.class_id] ?? `class_${box.class_id}`;
+            const labelText = `${cname}`;
+            ctx.font = "600 11px sans-serif";
+            const tw = ctx.measureText(labelText).width;
+            const lh = 17;
+            const lx = p1.sx;
+            const ly = p1.sy >= lh + 2 ? p1.sy - lh : p1.sy;
+            ctx.fillStyle = color;
+            ctx.fillRect(lx, ly, tw + 10, lh);
+            ctx.fillStyle = "#0b0d12";
+            ctx.fillText(labelText, lx + 5, ly + 12.5);
+          }
+
+          if (isSelected) {
+            const handles = getHandlesForBox(box);
+            for (const hd of handles) {
+              ctx.fillStyle = "#ffffff";
+              ctx.strokeStyle = color;
+              ctx.lineWidth = 1.8;
+              ctx.fillRect(hd.x - 4, hd.y - 4, 8, 8);
+              ctx.strokeRect(hd.x - 4, hd.y - 4, 8, 8);
+            }
+          }
+        });
+
+        // Draw preview box while creating
+        if (state.drag && state.drag.type === "draw") {
+          const { startIx, startIy, curIx, curIy } = state.drag;
+          const p1 = imageToScreen(Math.min(startIx, curIx), Math.min(startIy, curIy));
+          const p2 = imageToScreen(Math.max(startIx, curIx), Math.max(startIy, curIy));
+          const color = classColor(state.activeClassId);
+          ctx.fillStyle = hexToRgba(color, 0.22);
+          ctx.fillRect(p1.sx, p1.sy, p2.sx - p1.sx, p2.sy - p1.sy);
+          ctx.strokeStyle = color;
+          ctx.lineWidth = 2;
+          ctx.setLineDash([5, 4]);
+          ctx.strokeRect(p1.sx, p1.sy, p2.sx - p1.sx, p2.sy - p1.sy);
+          ctx.setLineDash([]);
+        }
+
+        ctx.restore();
+      }
+
+      // Sidebar & UI Rendering
+      function applyImageFilters() {
+        const q = searchInput.value.trim().toLowerCase();
+        const status = statusFilter.value;
+        state.filteredImages = state.images.filter(img => {
+          if (q && !img.path.toLowerCase().includes(q)) return false;
+          if (status !== "all" && img.status !== status) return false;
+          return true;
+        });
+        renderImageList();
+      }
+
+      function renderProgress() {
+        const total = state.images.length;
+        const done = state.images.filter(i => i.status === "labeled" || i.status === "empty").length;
+        progressPill.textContent = `${done} / ${total} done`;
+        imageCountLabel.textContent = `${state.filteredImages.length}`;
+      }
+
+      function renderImageList() {
+        renderProgress();
+        imageListEl.innerHTML = "";
+        for (const img of state.filteredImages) {
+          const el = document.createElement("div");
+          el.className = "img-item" + (state.currentImage && state.currentImage.path === img.path ? " active" : "");
+          el.onclick = () => selectImageByPath(img.path);
+
+          const dot = document.createElement("span");
+          dot.className = `status-dot status-${img.status}`;
+
+          const name = document.createElement("span");
+          name.className = "img-name";
+          name.textContent = img.path;
+          name.title = img.path;
+
+          const badge = document.createElement("span");
+          badge.className = "badge-count";
+          badge.textContent = img.status === "empty" ? "BG" : `${img.box_count}`;
+
+          el.append(dot, name, badge);
+          imageListEl.appendChild(el);
+        }
+      }
+
+      function renderClasses() {
+        classCountLabel.textContent = `${state.classes.length}`;
+        const q = classFilterInput.value.trim().toLowerCase();
+        classListEl.innerHTML = "";
+        state.classes.forEach((cname, cid) => {
+          if (q && !cname.toLowerCase().includes(q) && !String(cid).includes(q)) {
+            return;
+          }
+          const el = document.createElement("div");
+          el.className = "class-item" + (state.activeClassId === cid ? " active" : "");
+          el.onclick = () => {
+            state.activeClassId = cid;
+            renderClasses();
+          };
+
+          const hk = document.createElement("span");
+          hk.className = "class-hotkey";
+          hk.textContent = `${cid}`;
+          hk.style.width = "20px";
+          hk.title = cid < 9 ? `ID ${cid} (Key ${cid + 1})` : `ID ${cid}`;
+
+          const sw = document.createElement("span");
+          sw.className = "color-swatch";
+          sw.style.background = classColor(cid);
+
+          const label = document.createElement("span");
+          label.className = "class-name";
+          label.textContent = cname;
+
+          const renameBtn = document.createElement("button");
+          renameBtn.className = "icon-btn";
+          renameBtn.type = "button";
+          renameBtn.textContent = "✎";
+          renameBtn.title = "Rename class";
+          renameBtn.onclick = async (e) => {
+            e.stopPropagation();
+            const next = prompt(`Rename class '${cname}':`, cname);
+            if (!next || next.trim() === cname) return;
+            try {
+              const data = await api(`/api/classes/${cid}`, {
+                method: "PUT",
+                body: JSON.stringify({ name: next.trim() }),
+              });
+              state.classes = data.classes;
+              renderClasses();
+              renderBoxList();
+              renderCanvas();
+            } catch (err) {
+              showToast(err.message);
+            }
+          };
+
+          const delBtn = document.createElement("button");
+          delBtn.className = "icon-btn";
+          delBtn.type = "button";
+          delBtn.textContent = "×";
+          delBtn.title = "Delete class";
+          delBtn.onclick = async (e) => {
+            e.stopPropagation();
+            try {
+              let data;
+              try {
+                data = await api(`/api/classes/${cid}`, { method: "DELETE" });
+              } catch (err) {
+                if (!err.message.includes("used by")) throw err;
+                const ok = confirm(`${err.message}.\nDelete this class and remove/shift those annotations?`);
+                if (!ok) return;
+                data = await api(`/api/classes/${cid}?force=1`, { method: "DELETE" });
+              }
+              state.classes = data.classes;
+              if (state.activeClassId >= state.classes.length) {
+                state.activeClassId = Math.max(0, state.classes.length - 1);
+              }
+              if (state.currentImage) {
+                await loadAnnotationsForCurrent();
+              }
+              await refreshImages();
+              renderClasses();
+            } catch (err) {
+              showToast(err.message);
+            }
+          };
+
+          el.append(hk, sw, label, renameBtn, delBtn);
+          classListEl.appendChild(el);
+        });
+      }
+
+      function renderBoxList() {
+        boxCountLabel.textContent = `${state.boxes.length}`;
+        boxListEl.innerHTML = "";
+        state.boxes.forEach((box, idx) => {
+          const el = document.createElement("div");
+          el.className = "box-item" + (idx === state.selectedBoxIdx ? " active" : "");
+          el.onclick = () => {
+            state.selectedBoxIdx = idx;
+            renderBoxList();
+            renderCanvas();
+          };
+
+          const sw = document.createElement("span");
+          sw.className = "color-swatch";
+          sw.style.background = classColor(box.class_id);
+
+          const meta = document.createElement("div");
+          meta.className = "box-meta";
+
+          const sel = document.createElement("select");
+          sel.className = "box-class-select";
+          state.classes.forEach((cname, cid) => {
+            const opt = document.createElement("option");
+            opt.value = String(cid);
+            opt.textContent = `${cid}: ${cname}`;
+            if (cid === box.class_id) opt.selected = true;
+            sel.appendChild(opt);
+          });
+          sel.onclick = (e) => e.stopPropagation();
+          sel.onchange = () => {
+            pushHistory();
+            box.class_id = Number(sel.value);
+            setDirty(true);
+            renderBoxList();
+            renderCanvas();
+            scheduleAutoSave();
+          };
+
+          const coords = document.createElement("div");
+          coords.className = "box-coords";
+          coords.textContent = `${box.xc.toFixed(3)}, ${box.yc.toFixed(3)} • ${box.w.toFixed(3)}×${box.h.toFixed(3)}`;
+
+          meta.append(sel, coords);
+
+          const del = document.createElement("button");
+          del.className = "icon-btn";
+          del.type = "button";
+          del.textContent = "×";
+          del.title = "Delete box";
+          del.onclick = (e) => {
+            e.stopPropagation();
+            deleteBoxAt(idx);
+          };
+
+          el.append(sw, meta, del);
+          boxListEl.appendChild(el);
+        });
+      }
+
+      function setMode(nextMode) {
+        state.mode = nextMode;
+        document.getElementById("btnModeDraw").classList.toggle("active", nextMode === "draw");
+        document.getElementById("btnModeSelect").classList.toggle("active", nextMode === "select");
+        canvas.style.cursor = nextMode === "draw" ? "crosshair" : "default";
+        renderCanvas();
+      }
+
+      let autoSaveTimer = null;
+      function scheduleAutoSave() {
+        if (!chkAutoSave.checked || !state.currentImage) return;
+        clearTimeout(autoSaveTimer);
+        autoSaveTimer = setTimeout(() => saveCurrentAnnotations(true), 250);
+      }
+
+      async function saveCurrentAnnotations(silent = false) {
+        if (!state.currentImage) return true;
+        clearTimeout(autoSaveTimer);
+        const targetPath = state.currentImage.path;
+        try {
+          const res = await api(`/api/annotations/${encodePath(targetPath)}`, {
+            method: "PUT",
+            body: JSON.stringify({
+              boxes: state.boxes,
+              mark_empty: state.boxes.length === 0 && state.markEmpty,
+            }),
+          });
+          setDirty(false);
+          const item = state.images.find(i => i.path === targetPath);
+          if (item) {
+            item.status = res.status;
+            item.box_count = res.box_count;
+          }
+          renderImageList();
+          statusLeft.textContent = `Saved ${targetPath} (${res.status})`;
+          if (!silent) showToast(`Saved ${res.box_count} box(es)`);
+          return true;
+        } catch (err) {
+          showToast(`Save failed: ${err.message}`);
+          return false;
+        }
+      }
+
+      async function loadAnnotationsForCurrent() {
+        if (!state.currentImage) return;
+        const data = await api(`/api/annotations/${encodePath(state.currentImage.path)}`);
+        state.boxes = data.boxes || [];
+        state.markEmpty = data.status === "empty";
+        state.selectedBoxIdx = -1;
+        state.undoStack = [];
+        state.redoStack = [];
+        setDirty(false);
+        statusLeft.textContent = `Label file: ${data.label_file}`;
+        renderBoxList();
+        renderCanvas();
+      }
+
+      async function selectImageByIndex(idx) {
+        if (idx < 0 || idx >= state.filteredImages.length) return;
+        if (state.dirty && chkAutoSave.checked) {
+          await saveCurrentAnnotations(true);
+        }
+        state.currentIndex = idx;
+        state.currentImage = state.filteredImages[idx];
+        renderImageList();
+
+        const activeEl = imageListEl.querySelector(".img-item.active");
+        if (activeEl) activeEl.scrollIntoView({ block: "nearest" });
+
+        hudImage.textContent = `${state.currentImage.path} (${state.currentImage.width}×${state.currentImage.height})`;
+        emptyStage.style.display = "none";
+
+        const img = new Image();
+        img.onload = async () => {
+          state.imgElement = img;
+          await loadAnnotationsForCurrent();
+          fitToScreen();
+        };
+        img.src = `/api/image/${encodePath(state.currentImage.path)}`;
+      }
+
+      function selectImageByPath(relPath) {
+        const idx = state.filteredImages.findIndex(i => i.path === relPath);
+        if (idx >= 0) selectImageByIndex(idx);
+      }
+
+      function deleteBoxAt(idx) {
+        if (idx < 0 || idx >= state.boxes.length) return;
+        pushHistory();
+        state.boxes.splice(idx, 1);
+        state.markEmpty = false;
+        state.selectedBoxIdx = Math.min(idx, state.boxes.length - 1);
+        setDirty(true);
+        renderBoxList();
+        renderCanvas();
+        scheduleAutoSave();
+      }
+
+      function undo() {
+        if (!state.undoStack.length) return;
+        state.redoStack.push({
+          boxes: cloneBoxes(state.boxes),
+          markEmpty: state.markEmpty,
+        });
+        const snap = state.undoStack.pop();
+        state.boxes = cloneBoxes(snap.boxes);
+        state.markEmpty = snap.markEmpty;
+        state.selectedBoxIdx = -1;
+        setDirty(true);
+        renderBoxList();
+        renderCanvas();
+        scheduleAutoSave();
+      }
+
+      function redo() {
+        if (!state.redoStack.length) return;
+        state.undoStack.push({
+          boxes: cloneBoxes(state.boxes),
+          markEmpty: state.markEmpty,
+        });
+        const snap = state.redoStack.pop();
+        state.boxes = cloneBoxes(snap.boxes);
+        state.markEmpty = snap.markEmpty;
+        state.selectedBoxIdx = -1;
+        setDirty(true);
+        renderBoxList();
+        renderCanvas();
+        scheduleAutoSave();
+      }
+
+      async function copyFromPrevious() {
+        if (!state.currentImage) return;
+        const fullIdx = state.images.findIndex(i => i.path === state.currentImage.path);
+        if (fullIdx <= 0) {
+          showToast("No previous image");
+          return;
+        }
+        const prevPath = state.images[fullIdx - 1].path;
+        try {
+          const data = await api(`/api/annotations/${encodePath(prevPath)}`);
+          if (!data.boxes || data.boxes.length === 0) {
+            showToast("Previous image has no boxes");
+            return;
+          }
+          pushHistory();
+          state.boxes = cloneBoxes(data.boxes);
+          state.markEmpty = false;
+          state.selectedBoxIdx = state.boxes.length - 1;
+          setDirty(true);
+          renderBoxList();
+          renderCanvas();
+          scheduleAutoSave();
+          showToast(`Copied ${state.boxes.length} box(es) from ${prevPath}`);
+        } catch (err) {
+          showToast(err.message);
+        }
+      }
+
+      async function refreshImages() {
+        const data = await api("/api/images");
+        state.images = data.images;
+        applyImageFilters();
+      }
+
+      async function init() {
+        const info = await api("/api/info");
+        state.classes = info.classes || [];
+        await refreshImages();
+        renderClasses();
+        resizeCanvas();
+        if (state.filteredImages.length > 0) {
+          await selectImageByIndex(0);
+        } else {
+          emptyStage.style.display = "flex";
+        }
+      }
+
+      // Canvas Mouse Events
+      canvas.addEventListener("contextmenu", (e) => e.preventDefault());
+
+      canvas.addEventListener("mousedown", (e) => {
+        if (!state.imgElement) return;
+        const rect = canvas.getBoundingClientRect();
+        const sx = e.clientX - rect.left;
+        const sy = e.clientY - rect.top;
+        const { ix, iy } = screenToImage(sx, sy);
+
+        // Pan on Space+Left or Middle click
+        if (state.spacePressed || e.button === 1) {
+          state.drag = {
+            type: "pan",
+            startSx: sx,
+            startSy: sy,
+            origOffsetX: state.offsetX,
+            origOffsetY: state.offsetY,
+          };
+          canvas.style.cursor = "grabbing";
+          return;
+        }
+
+        // Right-click selects box under cursor quickly
+        if (e.button === 2) {
+          const hits = hitTestBoxes(ix, iy);
+          if (hits.length > 0) {
+            const curPos = hits.indexOf(state.selectedBoxIdx);
+            state.selectedBoxIdx = hits[(curPos + 1) % hits.length];
+            renderBoxList();
+            renderCanvas();
+          }
+          return;
+        }
+
+        if (e.button !== 0) return;
+
+        // Check resize handle on selected box in either mode
+        const handle = hitTestHandle(sx, sy);
+        if (handle) {
+          pushHistory();
+          const px = boxToPixels(state.boxes[state.selectedBoxIdx]);
+          state.drag = {
+            type: "resize",
+            handleId: handle.id,
+            boxIdx: state.selectedBoxIdx,
+            origPx: px,
+          };
+          return;
+        }
+
+        if (state.mode === "draw") {
+          if (state.classes.length === 0) {
+            showToast("Add at least one class on the right first!");
+            document.getElementById("newClassInput").focus();
+            return;
+          }
+          const iw = state.imgElement.naturalWidth;
+          const ih = state.imgElement.naturalHeight;
+          const clampedX = Math.max(0, Math.min(iw, ix));
+          const clampedY = Math.max(0, Math.min(ih, iy));
+          state.drag = {
+            type: "draw",
+            startIx: clampedX,
+            startIy: clampedY,
+            curIx: clampedX,
+            curIy: clampedY,
+          };
+          return;
+        }
+
+        // Select / Move mode
+        const hits = hitTestBoxes(ix, iy);
+        if (hits.length > 0) {
+          if (!hits.includes(state.selectedBoxIdx)) {
+            state.selectedBoxIdx = hits[0];
+          }
+          const box = state.boxes[state.selectedBoxIdx];
+          const px = boxToPixels(box);
+          pushHistory();
+          state.drag = {
+            type: "move",
+            boxIdx: state.selectedBoxIdx,
+            startIx: ix,
+            startIy: iy,
+            origPx: px,
+            moved: false,
+            hits,
+          };
+          renderBoxList();
+          renderCanvas();
+        } else {
+          state.selectedBoxIdx = -1;
+          renderBoxList();
+          renderCanvas();
+        }
+      });
+
+      window.addEventListener("mousemove", (e) => {
+        const rect = canvas.getBoundingClientRect();
+        const sx = e.clientX - rect.left;
+        const sy = e.clientY - rect.top;
+
+        if (!state.imgElement) return;
+
+        if (!state.drag) {
+          const handle = hitTestHandle(sx, sy);
+          if (state.spacePressed) {
+            canvas.style.cursor = "grab";
+          } else if (handle) {
+            canvas.style.cursor = handle.cursor;
+          } else if (state.mode === "draw") {
+            canvas.style.cursor = "crosshair";
+          } else {
+            const { ix, iy } = screenToImage(sx, sy);
+            canvas.style.cursor = hitTestBoxes(ix, iy).length ? "move" : "default";
+          }
+          return;
+        }
+
+        const iw = state.imgElement.naturalWidth;
+        const ih = state.imgElement.naturalHeight;
+        const { ix, iy } = screenToImage(sx, sy);
+
+        if (state.drag.type === "pan") {
+          state.offsetX = state.drag.origOffsetX + (sx - state.drag.startSx);
+          state.offsetY = state.drag.origOffsetY + (sy - state.drag.startSy);
+          renderCanvas();
+        } else if (state.drag.type === "draw") {
+          state.drag.curIx = Math.max(0, Math.min(iw, ix));
+          state.drag.curIy = Math.max(0, Math.min(ih, iy));
+          renderCanvas();
+        } else if (state.drag.type === "move") {
+          const dx = ix - state.drag.startIx;
+          const dy = iy - state.drag.startIy;
+          if (Math.abs(dx) > 1 || Math.abs(dy) > 1) state.drag.moved = true;
+          const { x1, y1, x2, y2 } = state.drag.origPx;
+          const bw = x2 - x1;
+          const bh = y2 - y1;
+          const nx1 = Math.max(0, Math.min(iw - bw, x1 + dx));
+          const ny1 = Math.max(0, Math.min(ih - bh, y1 + dy));
+          const box = state.boxes[state.drag.boxIdx];
+          state.boxes[state.drag.boxIdx] = pixelsToBox(box.class_id, nx1, ny1, nx1 + bw, ny1 + bh);
+          renderCanvas();
+        } else if (state.drag.type === "resize") {
+          let { x1, y1, x2, y2 } = state.drag.origPx;
+          const hid = state.drag.handleId;
+          const cx = Math.max(0, Math.min(iw, ix));
+          const cy = Math.max(0, Math.min(ih, iy));
+          if (hid.includes("w")) x1 = Math.min(cx, x2 - 4);
+          if (hid.includes("e")) x2 = Math.max(cx, x1 + 4);
+          if (hid.includes("n")) y1 = Math.min(cy, y2 - 4);
+          if (hid.includes("s")) y2 = Math.max(cy, y1 + 4);
+          const box = state.boxes[state.drag.boxIdx];
+          state.boxes[state.drag.boxIdx] = pixelsToBox(box.class_id, x1, y1, x2, y2);
+          renderCanvas();
+        }
+      });
+
+      window.addEventListener("mouseup", () => {
+        if (!state.drag) return;
+        const drag = state.drag;
+        state.drag = null;
+
+        if (drag.type === "pan") {
+          canvas.style.cursor = state.mode === "draw" ? "crosshair" : "default";
+          return;
+        }
+
+        if (drag.type === "draw") {
+          const bw = Math.abs(drag.curIx - drag.startIx);
+          const bh = Math.abs(drag.curIy - drag.startIy);
+          if (bw >= 4 && bh >= 4) {
+            pushHistory();
+            const newBox = pixelsToBox(state.activeClassId, drag.startIx, drag.startIy, drag.curIx, drag.curIy);
+            state.boxes.push(newBox);
+            state.markEmpty = false;
+            state.selectedBoxIdx = state.boxes.length - 1;
+            setDirty(true);
+            renderBoxList();
+            scheduleAutoSave();
+          }
+          renderCanvas();
+          return;
+        }
+
+        if (drag.type === "move") {
+          if (!drag.moved) {
+            // Undo no-op history push; cycle overlapping boxes if multiple under cursor
+            state.undoStack.pop();
+            if (drag.hits.length > 1) {
+              const curPos = drag.hits.indexOf(state.selectedBoxIdx);
+              state.selectedBoxIdx = drag.hits[(curPos + 1) % drag.hits.length];
+              renderBoxList();
+              renderCanvas();
+            }
+          } else {
+            setDirty(true);
+            renderBoxList();
+            scheduleAutoSave();
+          }
+          return;
+        }
+
+        if (drag.type === "resize") {
+          setDirty(true);
+          renderBoxList();
+          scheduleAutoSave();
+        }
+      });
+
+      canvas.addEventListener("wheel", (e) => {
+        e.preventDefault();
+        const rect = canvas.getBoundingClientRect();
+        const factor = e.deltaY < 0 ? 1.15 : 1 / 1.15;
+        zoomBy(factor, e.clientX - rect.left, e.clientY - rect.top);
+      }, { passive: false });
+
+      // Toolbar & Forms
+      document.getElementById("btnPrev").onclick = () => selectImageByIndex(state.currentIndex - 1);
+      document.getElementById("btnNext").onclick = () => selectImageByIndex(state.currentIndex + 1);
+      document.getElementById("btnModeDraw").onclick = () => setMode("draw");
+      document.getElementById("btnModeSelect").onclick = () => setMode("select");
+      document.getElementById("btnCopyPrev").onclick = copyFromPrevious;
+      document.getElementById("btnUndo").onclick = undo;
+      document.getElementById("btnRedo").onclick = redo;
+      document.getElementById("btnZoomIn").onclick = () => zoomBy(1.25);
+      document.getElementById("btnZoomOut").onclick = () => zoomBy(1 / 1.25);
+      document.getElementById("btnZoomFit").onclick = fitToScreen;
+      document.getElementById("btnSave").onclick = () => saveCurrentAnnotations(false);
+
+      document.getElementById("btnMarkEmpty").onclick = () => {
+        if (!state.currentImage) return;
+        pushHistory();
+        state.boxes = [];
+        state.markEmpty = true;
+        state.selectedBoxIdx = -1;
+        setDirty(true);
+        renderBoxList();
+        renderCanvas();
+        saveCurrentAnnotations(false);
+      };
+
+      document.getElementById("btnClearBoxes").onclick = () => {
+        if (!state.currentImage) return;
+        pushHistory();
+        state.boxes = [];
+        state.markEmpty = false;
+        state.selectedBoxIdx = -1;
+        setDirty(true);
+        renderBoxList();
+        renderCanvas();
+        saveCurrentAnnotations(true);
+      };
+
+      document.getElementById("btnToggleLabels").onclick = (e) => {
+        state.showLabels = !state.showLabels;
+        e.currentTarget.classList.toggle("active", state.showLabels);
+        renderCanvas();
+      };
+
+      document.getElementById("btnRescan").onclick = async () => {
+        const curPath = state.currentImage ? state.currentImage.path : null;
+        const data = await api("/api/rescan", { method: "POST" });
+        state.images = data.images;
+        state.classes = data.classes;
+        renderClasses();
+        applyImageFilters();
+        if (curPath) {
+          const idx = state.filteredImages.findIndex(i => i.path === curPath);
+          if (idx >= 0) {
+            state.currentIndex = idx;
+            renderImageList();
+          } else if (state.filteredImages.length > 0) {
+            await selectImageByIndex(0);
+          }
+        } else if (state.filteredImages.length > 0) {
+          await selectImageByIndex(0);
+        }
+        showToast(`Rescanned: ${state.images.length} images`);
+      };
+
+      document.getElementById("addClassForm").onsubmit = async (e) => {
+        e.preventDefault();
+        const input = document.getElementById("newClassInput");
+        const name = input.value.trim();
+        if (!name) return;
+        try {
+          const data = await api("/api/classes", {
+            method: "POST",
+            body: JSON.stringify({ name }),
+          });
+          state.classes = data.classes;
+          state.activeClassId = state.classes.length - 1;
+          input.value = "";
+          renderClasses();
+          renderBoxList();
+        } catch (err) {
+          showToast(err.message);
+        }
+      };
+
+      searchInput.oninput = applyImageFilters;
+      classFilterInput.oninput = renderClasses;
+      statusFilter.onchange = applyImageFilters;
+
+      document.getElementById("btnLoadCoco").onclick = async () => {
+        const ok = confirm(
+          "Load the 80 COCO classes and remap any matching existing class labels (e.g. cat -> 15)?"
+        );
+        if (!ok) return;
+        try {
+          if (state.dirty) await saveCurrentAnnotations(true);
+          const prevActive = String(state.activeClassId);
+          const data = await api("/api/classes/load-coco", {
+            method: "POST",
+            body: JSON.stringify({ remap: true }),
+          });
+          state.classes = data.classes;
+          if (data.mapping && Object.prototype.hasOwnProperty.call(data.mapping, prevActive)) {
+            state.activeClassId = data.mapping[prevActive];
+          } else if (state.activeClassId >= state.classes.length) {
+            state.activeClassId = 0;
+          }
+          renderClasses();
+          const activeEl = classListEl.querySelector(".class-item.active");
+          if (activeEl) activeEl.scrollIntoView({ block: "nearest" });
+          if (state.currentImage) {
+            await loadAnnotationsForCurrent();
+          }
+          await refreshImages();
+          showToast(
+            `Loaded COCO 80 classes (remapped ${data.remapped_boxes} box(es) in ${data.remapped_files} file(s))`
+          );
+        } catch (err) {
+          showToast(err.message);
+        }
+      };
+
+      // Export Modal
+      const exportModal = document.getElementById("exportModal");
+      const exportResult = document.getElementById("exportResult");
+      document.getElementById("btnExport").onclick = async () => {
+        if (state.dirty) await saveCurrentAnnotations(true);
+        exportResult.style.display = "none";
+        exportModal.classList.add("open");
+      };
+      document.getElementById("btnCloseExport").onclick = () => exportModal.classList.remove("open");
+      document.getElementById("btnRunExport").onclick = async () => {
+        try {
+          const res = await api("/api/export", {
+            method: "POST",
+            body: JSON.stringify({
+              output_dir: document.getElementById("exportDirInput").value,
+              val_ratio: Number(document.getElementById("exportValRatio").value),
+              seed: Number(document.getElementById("exportSeed").value),
+              include_empty: document.getElementById("exportIncludeEmpty").checked,
+              include_unlabeled: document.getElementById("exportIncludeUnlabeled").checked,
+            }),
+          });
+          exportResult.style.display = "block";
+          exportResult.textContent =
+            `Exported successfully!\n` +
+            `Train images: ${res.train_count} | Val images: ${res.val_count} | Boxes: ${res.total_boxes}\n` +
+            `Classes (${res.nc})\n` +
+            `data.yaml: ${res.yaml_path}\n\n` +
+            `Train command:\n` +
+            `yolo detect train data="${res.yaml_path}" model=yolo11n.pt epochs=50 imgsz=640`;
+        } catch (err) {
+          showToast(`Export error: ${err.message}`);
+        }
+      };
+
+      // Help Modal
+      const helpModal = document.getElementById("helpModal");
+      document.getElementById("btnHelp").onclick = () => helpModal.classList.add("open");
+      document.getElementById("btnCloseHelp").onclick = () => helpModal.classList.remove("open");
+      [exportModal, helpModal].forEach(modal => {
+        modal.addEventListener("click", (e) => {
+          if (e.target === modal) modal.classList.remove("open");
+        });
+      });
+
+      // Keyboard Shortcuts
+      window.addEventListener("keydown", (e) => {
+        const tag = (e.target && e.target.tagName) ? e.target.tagName.toLowerCase() : "";
+        if (tag === "input" || tag === "textarea" || tag === "select") {
+          if (e.key === "Escape") e.target.blur();
+          return;
+        }
+
+        if (e.code === "Space") {
+          e.preventDefault();
+          state.spacePressed = true;
+          canvas.style.cursor = "grab";
+          return;
+        }
+
+        if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
+          e.preventDefault();
+          saveCurrentAnnotations(false);
+          return;
+        }
+        if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") {
+          e.preventDefault();
+          if (e.shiftKey) redo(); else undo();
+          return;
+        }
+        if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "y") {
+          e.preventDefault();
+          redo();
+          return;
+        }
+
+        if (e.key === "?" || (e.shiftKey && e.key === "/")) {
+          helpModal.classList.toggle("open");
+          return;
+        }
+        if (e.key === "Escape") {
+          exportModal.classList.remove("open");
+          helpModal.classList.remove("open");
+          return;
+        }
+
+        const k = e.key.toLowerCase();
+        if (k === "w") setMode("draw");
+        else if (k === "v") setMode("select");
+        else if (k === "a" || e.key === "ArrowLeft") selectImageByIndex(state.currentIndex - 1);
+        else if (k === "d" || e.key === "ArrowRight") selectImageByIndex(state.currentIndex + 1);
+        else if (k === "c") copyFromPrevious();
+        else if (k === "e") document.getElementById("btnMarkEmpty").click();
+        else if (k === "f" || k === "0") fitToScreen();
+        else if (k === "h") document.getElementById("btnToggleLabels").click();
+        else if (e.key === "Tab") {
+          e.preventDefault();
+          if (state.boxes.length > 0) {
+            state.selectedBoxIdx = (state.selectedBoxIdx + 1) % state.boxes.length;
+            renderBoxList();
+            renderCanvas();
+          }
+        } else if (e.key === "Delete" || e.key === "Backspace") {
+          if (state.selectedBoxIdx >= 0) deleteBoxAt(state.selectedBoxIdx);
+        } else if (/^[1-9]$/.test(e.key)) {
+          const cid = Number(e.key) - 1;
+          if (cid < state.classes.length) {
+            state.activeClassId = cid;
+            if (state.mode === "select" && state.selectedBoxIdx >= 0) {
+              pushHistory();
+              state.boxes[state.selectedBoxIdx].class_id = cid;
+              setDirty(true);
+              renderBoxList();
+              renderCanvas();
+              scheduleAutoSave();
+            }
+            renderClasses();
+          }
+        }
+      });
+
+      window.addEventListener("keyup", (e) => {
+        if (e.code === "Space") {
+          state.spacePressed = false;
+          canvas.style.cursor = state.mode === "draw" ? "crosshair" : "default";
+        }
+      });
+
+      window.addEventListener("resize", resizeCanvas);
+      init().catch(err => showToast(`Init error: ${err.message}`, 4000));
+    })();
+  </script>
+</body>
+</html>

@@ -1,0 +1,818 @@
+"""Lightweight local YOLO bounding-box annotation tool.
+
+Serves a Flask + HTML5 Canvas annotation studio for labeling images in standard
+YOLO format (<class_id> <x_center> <y_center> <width> <height>), managing
+classes.txt, and exporting train/val splits with data.yaml for Ultralytics YOLO.
+"""
+
+from __future__ import annotations
+
+import argparse
+import math
+import os
+import random
+import re
+import shutil
+import threading
+import webbrowser
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Optional
+
+import yaml
+from flask import Flask, Response, jsonify, render_template, request, send_file
+from PIL import Image
+
+IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".bmp", ".webp"}
+EXCLUDED_DIR_NAMES = {
+    "__pycache__",
+    "dataset",
+    "labels",
+    "node_modules",
+    "static",
+    "templates",
+    "tests",
+    "yolo_dataset",
+}
+COCO_CLASSES = [
+    "person", "bicycle", "car", "motorcycle", "airplane", "bus", "train", "truck",
+    "boat", "traffic light", "fire hydrant", "stop sign", "parking meter", "bench",
+    "bird", "cat", "dog", "horse", "sheep", "cow", "elephant", "bear", "zebra",
+    "giraffe", "backpack", "umbrella", "handbag", "tie", "suitcase", "frisbee",
+    "skis", "snowboard", "sports ball", "kite", "baseball bat", "baseball glove",
+    "skateboard", "surfboard", "tennis racket", "bottle", "wine glass", "cup",
+    "fork", "knife", "spoon", "bowl", "banana", "apple", "sandwich", "orange",
+    "broccoli", "carrot", "hot dog", "pizza", "donut", "cake", "chair", "couch",
+    "potted plant", "bed", "dining table", "toilet", "tv", "laptop", "mouse",
+    "remote", "keyboard", "cell phone", "microwave", "oven", "toaster", "sink",
+    "refrigerator", "book", "clock", "vase", "scissors", "teddy bear",
+    "hair drier", "toothbrush",
+]
+
+
+def _natural_sort_key(text: str) -> list[Any]:
+    """Return a natural sort key splitting digits and text."""
+    return [int(part) if part.isdigit() else part.lower() for part in re.split(r"(\d+)", text)]
+
+
+def _clamp01(value: float) -> float:
+    return max(0.0, min(1.0, value))
+
+
+@dataclass(frozen=True)
+class YoloBox:
+    """Normalized YOLO bounding box."""
+
+    class_id: int
+    xc: float
+    yc: float
+    w: float
+    h: float
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "class_id": self.class_id,
+            "xc": round(self.xc, 6),
+            "yc": round(self.yc, 6),
+            "w": round(self.w, 6),
+            "h": round(self.h, 6),
+        }
+
+    def to_yolo_line(self) -> str:
+        return f"{self.class_id} {self.xc:.6f} {self.yc:.6f} {self.w:.6f} {self.h:.6f}"
+
+
+def parse_yolo_lines(content: str) -> list[YoloBox]:
+    """Parse normalized YOLO bounding-box lines defensively."""
+    boxes: list[YoloBox] = []
+    for raw_line in content.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split()
+        if len(parts) < 5:
+            continue
+        try:
+            class_id = int(parts[0])
+            xc = float(parts[1])
+            yc = float(parts[2])
+            w = float(parts[3])
+            h = float(parts[4])
+        except ValueError:
+            continue
+        if class_id < 0 or not all(math.isfinite(v) for v in (xc, yc, w, h)):
+            continue
+        xc = _clamp01(xc)
+        yc = _clamp01(yc)
+        w = _clamp01(w)
+        h = _clamp01(h)
+        if w <= 0.0 or h <= 0.0:
+            continue
+        boxes.append(YoloBox(class_id=class_id, xc=xc, yc=yc, w=w, h=h))
+    return boxes
+
+
+def validate_box_payload(raw: dict[str, Any]) -> Optional[YoloBox]:
+    """Validate and normalize a box dictionary from an API payload."""
+    try:
+        class_id = int(raw["class_id"])
+        xc = float(raw["xc"])
+        yc = float(raw["yc"])
+        w = float(raw["w"])
+        h = float(raw["h"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if class_id < 0 or not all(math.isfinite(v) for v in (xc, yc, w, h)):
+        return None
+    x1 = _clamp01(xc - w / 2.0)
+    y1 = _clamp01(yc - h / 2.0)
+    x2 = _clamp01(xc + w / 2.0)
+    y2 = _clamp01(yc + h / 2.0)
+    norm_w = x2 - x1
+    norm_h = y2 - y1
+    if norm_w <= 1e-6 or norm_h <= 1e-6:
+        return None
+    return YoloBox(
+        class_id=class_id,
+        xc=(x1 + x2) / 2.0,
+        yc=(y1 + y2) / 2.0,
+        w=norm_w,
+        h=norm_h,
+    )
+
+
+class AnnotationStore:
+    """Thread-safe manager for workspace images, YOLO labels, and classes."""
+
+    def __init__(
+        self,
+        images_dir: Path,
+        labels_dir: Optional[Path] = None,
+        classes_file: Optional[Path] = None,
+        recursive: bool = True,
+    ) -> None:
+        self.images_dir = images_dir.resolve()
+        self.labels_dir = (labels_dir if labels_dir is not None else self.images_dir / "labels").resolve()
+        self.recursive = recursive
+        self._lock = threading.RLock()
+
+        if classes_file is not None:
+            self.classes_file = classes_file.resolve()
+        else:
+            root_classes = self.images_dir / "classes.txt"
+            label_classes = self.labels_dir / "classes.txt"
+            self.classes_file = label_classes if (not root_classes.exists() and label_classes.exists()) else root_classes
+
+        self._dim_cache: dict[str, tuple[int, int]] = {}
+        self._images: list[str] = []
+        self._classes: list[str] = []
+        self.reload()
+
+    def reload(self) -> None:
+        """Rescan images and reload classes.txt."""
+        with self._lock:
+            self._classes = self._load_classes()
+            self._images = self._scan_images()
+            self._sync_classes_from_labels()
+
+    def _load_classes(self) -> list[str]:
+        if not self.classes_file.exists():
+            return []
+        lines = [line.strip() for line in self.classes_file.read_text(encoding="utf-8").splitlines()]
+        return [line for line in lines if line]
+
+    def _save_classes(self) -> None:
+        self.classes_file.parent.mkdir(parents=True, exist_ok=True)
+        content = "\n".join(self._classes) + ("\n" if self._classes else "")
+        self.classes_file.write_text(content, encoding="utf-8")
+
+    def _is_excluded_dir(self, dir_path: Path) -> bool:
+        resolved = dir_path.resolve()
+        if resolved != self.images_dir and resolved == self.labels_dir:
+            return True
+        name = dir_path.name
+        if name.startswith("."):
+            return True
+        if name in EXCLUDED_DIR_NAMES or name.startswith("yolo_dataset"):
+            return True
+        return False
+
+    def _scan_images(self) -> list[str]:
+        found: list[str] = []
+        if not self.images_dir.exists():
+            return found
+
+        if self.recursive:
+            for root, dirs, files in os.walk(self.images_dir):
+                root_path = Path(root)
+                dirs[:] = sorted(
+                    d for d in dirs if not self._is_excluded_dir(root_path / d)
+                )
+                for filename in files:
+                    file_path = root_path / filename
+                    if file_path.suffix.lower() in IMAGE_EXTENSIONS:
+                        rel = file_path.relative_to(self.images_dir).as_posix()
+                        found.append(rel)
+        else:
+            for file_path in self.images_dir.iterdir():
+                if file_path.is_file() and file_path.suffix.lower() in IMAGE_EXTENSIONS:
+                    found.append(file_path.name)
+
+        found.sort(key=_natural_sort_key)
+        return found
+
+    def _sync_classes_from_labels(self) -> None:
+        max_id = -1
+        for rel_path in self._images:
+            boxes, _ = self._read_boxes_for_image(rel_path)
+            for box in boxes:
+                if box.class_id > max_id:
+                    max_id = box.class_id
+        if max_id >= len(self._classes):
+            while len(self._classes) <= max_id:
+                self._classes.append(f"class_{len(self._classes)}")
+            self._save_classes()
+
+    def resolve_image_path(self, rel_path: str) -> Path:
+        """Resolve a relative image path safely within images_dir."""
+        clean_rel = rel_path.lstrip("/")
+        candidate = (self.images_dir / clean_rel).resolve()
+        if not candidate.is_relative_to(self.images_dir) or candidate == self.images_dir:
+            raise ValueError("Invalid image path")
+        if candidate.suffix.lower() not in IMAGE_EXTENSIONS or not candidate.is_file():
+            raise FileNotFoundError(rel_path)
+        return candidate
+
+    def primary_label_path(self, rel_path: str) -> Path:
+        rel_obj = Path(rel_path)
+        return self.labels_dir / rel_obj.with_suffix(".txt")
+
+    def _read_label_path_for_image(self, rel_path: str) -> Optional[Path]:
+        primary = self.primary_label_path(rel_path)
+        if primary.exists():
+            return primary
+        if self.labels_dir != self.images_dir:
+            fallback = (self.images_dir / rel_path).with_suffix(".txt")
+            if fallback.exists():
+                return fallback
+        return None
+
+    def _read_boxes_for_image(self, rel_path: str) -> tuple[list[YoloBox], str]:
+        label_path = self._read_label_path_for_image(rel_path)
+        if label_path is None:
+            return [], "unlabeled"
+        boxes = parse_yolo_lines(label_path.read_text(encoding="utf-8", errors="ignore"))
+        status = "labeled" if boxes else "empty"
+        return boxes, status
+
+    def _image_dimensions(self, rel_path: str) -> tuple[int, int]:
+        cached = self._dim_cache.get(rel_path)
+        if cached is not None:
+            return cached
+        full_path = self.resolve_image_path(rel_path)
+        with Image.open(full_path) as img:
+            size = (img.width, img.height)
+        self._dim_cache[rel_path] = size
+        return size
+
+    def list_images(self) -> list[dict[str, Any]]:
+        with self._lock:
+            items: list[dict[str, Any]] = []
+            for rel_path in self._images:
+                try:
+                    width, height = self._image_dimensions(rel_path)
+                except OSError:
+                    continue
+                boxes, status = self._read_boxes_for_image(rel_path)
+                items.append(
+                    {
+                        "path": rel_path,
+                        "name": Path(rel_path).name,
+                        "width": width,
+                        "height": height,
+                        "status": status,
+                        "box_count": len(boxes),
+                    }
+                )
+            return items
+
+    def get_annotations(self, rel_path: str) -> dict[str, Any]:
+        with self._lock:
+            self.resolve_image_path(rel_path)
+            width, height = self._image_dimensions(rel_path)
+            boxes, status = self._read_boxes_for_image(rel_path)
+            label_path = self._read_label_path_for_image(rel_path) or self.primary_label_path(rel_path)
+            try:
+                label_rel = label_path.relative_to(self.images_dir).as_posix()
+            except ValueError:
+                label_rel = str(label_path)
+            return {
+                "path": rel_path,
+                "width": width,
+                "height": height,
+                "status": status,
+                "label_file": label_rel,
+                "boxes": [box.to_dict() for box in boxes],
+            }
+
+    def save_annotations(
+        self,
+        rel_path: str,
+        raw_boxes: list[dict[str, Any]],
+        mark_empty: bool = False,
+    ) -> dict[str, Any]:
+        with self._lock:
+            self.resolve_image_path(rel_path)
+            parsed: list[YoloBox] = []
+            max_class_id = -1
+            for item in raw_boxes:
+                box = validate_box_payload(item)
+                if box is None:
+                    raise ValueError(f"Invalid bounding box payload: {item}")
+                parsed.append(box)
+                if box.class_id > max_class_id:
+                    max_class_id = box.class_id
+
+            if max_class_id >= len(self._classes):
+                raise ValueError(f"Unknown class_id {max_class_id}")
+
+            primary = self.primary_label_path(rel_path)
+            if parsed:
+                primary.parent.mkdir(parents=True, exist_ok=True)
+                content = "\n".join(box.to_yolo_line() for box in parsed) + "\n"
+                primary.write_text(content, encoding="utf-8")
+                status = "labeled"
+            elif mark_empty:
+                primary.parent.mkdir(parents=True, exist_ok=True)
+                primary.write_text("", encoding="utf-8")
+                status = "empty"
+            else:
+                if primary.exists():
+                    primary.unlink()
+                status = "unlabeled"
+
+            return {
+                "path": rel_path,
+                "status": status,
+                "box_count": len(parsed),
+                "boxes": [box.to_dict() for box in parsed],
+            }
+
+    def get_classes(self) -> list[str]:
+        with self._lock:
+            return list(self._classes)
+
+    def add_class(self, name: str) -> list[str]:
+        clean = name.strip()
+        if not clean:
+            raise ValueError("Class name cannot be empty")
+        with self._lock:
+            if clean in self._classes:
+                raise ValueError(f"Class '{clean}' already exists")
+            self._classes.append(clean)
+            self._save_classes()
+            return list(self._classes)
+
+    def rename_class(self, class_id: int, name: str) -> list[str]:
+        clean = name.strip()
+        if not clean:
+            raise ValueError("Class name cannot be empty")
+        with self._lock:
+            if not (0 <= class_id < len(self._classes)):
+                raise IndexError("Class ID out of range")
+            if clean in self._classes and self._classes[class_id] != clean:
+                raise ValueError(f"Class '{clean}' already exists")
+            self._classes[class_id] = clean
+            self._save_classes()
+            return list(self._classes)
+
+    def count_class_usage(self, class_id: int) -> tuple[int, int]:
+        """Return (box_count, image_count) referencing class_id."""
+        box_count = 0
+        image_count = 0
+        for rel_path in self._images:
+            boxes, _ = self._read_boxes_for_image(rel_path)
+            hits = sum(1 for b in boxes if b.class_id == class_id)
+            if hits:
+                box_count += hits
+                image_count += 1
+        return box_count, image_count
+
+    def delete_class(self, class_id: int, force: bool = False) -> list[str]:
+        """Delete a class and shift higher class IDs down across label files."""
+        with self._lock:
+            if not (0 <= class_id < len(self._classes)):
+                raise IndexError("Class ID out of range")
+            box_count, image_count = self.count_class_usage(class_id)
+            if box_count > 0 and not force:
+                raise RuntimeError(
+                    f"Class is used by {box_count} box(es) in {image_count} image(s)"
+                )
+
+            # Rewrite any primary or fallback label files so class indices stay valid.
+            for rel_path in self._images:
+                label_path = self._read_label_path_for_image(rel_path)
+                if label_path is None:
+                    continue
+                boxes = parse_yolo_lines(label_path.read_text(encoding="utf-8", errors="ignore"))
+                changed = False
+                updated: list[YoloBox] = []
+                for box in boxes:
+                    if box.class_id == class_id:
+                        changed = True
+                        continue
+                    if box.class_id > class_id:
+                        changed = True
+                        updated.append(
+                            YoloBox(
+                                class_id=box.class_id - 1,
+                                xc=box.xc,
+                                yc=box.yc,
+                                w=box.w,
+                                h=box.h,
+                            )
+                        )
+                    else:
+                        updated.append(box)
+                if changed:
+                    target = self.primary_label_path(rel_path)
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    text = "\n".join(b.to_yolo_line() for b in updated) + ("\n" if updated else "")
+                    target.write_text(text, encoding="utf-8")
+
+            self._classes.pop(class_id)
+            self._save_classes()
+            return list(self._classes)
+
+    def load_coco_classes(self, remap_existing: bool = True) -> dict[str, Any]:
+        """Load the 80 COCO classes and remap matching existing class IDs."""
+        with self._lock:
+            coco_lookup = {name.lower(): idx for idx, name in enumerate(COCO_CLASSES)}
+            target_classes = list(COCO_CLASSES)
+            id_map: dict[int, int] = {}
+
+            for old_id, old_name in enumerate(self._classes):
+                key = old_name.strip().lower()
+                if key in coco_lookup:
+                    id_map[old_id] = coco_lookup[key]
+                else:
+                    if old_name not in target_classes:
+                        target_classes.append(old_name)
+                    id_map[old_id] = target_classes.index(old_name)
+
+            remapped_boxes = 0
+            remapped_files = 0
+            needs_remap = remap_existing and any(old != new for old, new in id_map.items())
+
+            if needs_remap:
+                for rel_path in self._images:
+                    label_path = self._read_label_path_for_image(rel_path)
+                    if label_path is None:
+                        continue
+                    boxes = parse_yolo_lines(label_path.read_text(encoding="utf-8", errors="ignore"))
+                    file_changed = False
+                    updated: list[YoloBox] = []
+                    for box in boxes:
+                        new_id = id_map.get(box.class_id, box.class_id)
+                        if new_id != box.class_id:
+                            file_changed = True
+                            remapped_boxes += 1
+                        updated.append(
+                            YoloBox(
+                                class_id=new_id,
+                                xc=box.xc,
+                                yc=box.yc,
+                                w=box.w,
+                                h=box.h,
+                            )
+                        )
+                    if file_changed:
+                        remapped_files += 1
+                        target = self.primary_label_path(rel_path)
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        text = "\n".join(b.to_yolo_line() for b in updated) + ("\n" if updated else "")
+                        target.write_text(text, encoding="utf-8")
+
+            self._classes = target_classes
+            self._save_classes()
+            return {
+                "classes": list(self._classes),
+                "remapped_boxes": remapped_boxes,
+                "remapped_files": remapped_files,
+                "mapping": {str(k): v for k, v in id_map.items() if k != v},
+            }
+
+    def export_dataset(
+        self,
+        output_dir_name: str = "yolo_dataset",
+        val_ratio: float = 0.2,
+        include_empty: bool = True,
+        include_unlabeled: bool = False,
+        seed: int = 42,
+    ) -> dict[str, Any]:
+        """Export an Ultralytics-ready train/val dataset with data.yaml."""
+        clean_name = output_dir_name.strip() or "yolo_dataset"
+        out_dir = (self.images_dir / clean_name).resolve()
+        if not out_dir.is_relative_to(self.images_dir) or out_dir == self.images_dir:
+            raise ValueError("Output directory must be a subfolder inside images_dir")
+        if out_dir == self.labels_dir:
+            raise ValueError("Output directory cannot be the same as labels_dir")
+
+        if not (0.0 <= val_ratio < 1.0):
+            raise ValueError("val_ratio must be in [0.0, 1.0)")
+
+        with self._lock:
+            eligible: list[tuple[str, list[YoloBox]]] = []
+            for rel_path in self._images:
+                boxes, status = self._read_boxes_for_image(rel_path)
+                if status == "labeled":
+                    eligible.append((rel_path, boxes))
+                elif status == "empty" and include_empty:
+                    eligible.append((rel_path, []))
+                elif status == "unlabeled" and include_unlabeled:
+                    eligible.append((rel_path, []))
+
+            if not eligible:
+                raise ValueError("No eligible images to export")
+
+            rng = random.Random(seed)
+            shuffled = list(eligible)
+            rng.shuffle(shuffled)
+
+            if len(shuffled) == 1 or val_ratio == 0.0:
+                val_count = 0
+            else:
+                val_count = max(1, min(len(shuffled) - 1, round(len(shuffled) * val_ratio)))
+
+            val_items = shuffled[:val_count]
+            train_items = shuffled[val_count:]
+
+            if out_dir.exists():
+                shutil.rmtree(out_dir)
+
+            for split in ("train", "val"):
+                (out_dir / "images" / split).mkdir(parents=True, exist_ok=True)
+                (out_dir / "labels" / split).mkdir(parents=True, exist_ok=True)
+
+            total_boxes = 0
+            used_names: dict[str, set[str]] = {"train": set(), "val": set()}
+
+            def _copy_split(items: list[tuple[str, list[YoloBox]]], split: str) -> None:
+                nonlocal total_boxes
+                for rel_path, boxes in items:
+                    src_img = self.resolve_image_path(rel_path)
+                    # Flatten safely with prefix if duplicate basenames exist in subfolders.
+                    base_name = src_img.name
+                    if base_name in used_names[split]:
+                        base_name = rel_path.replace("/", "__")
+                    used_names[split].add(base_name)
+
+                    dst_img = out_dir / "images" / split / base_name
+                    dst_lbl = out_dir / "labels" / split / Path(base_name).with_suffix(".txt")
+                    shutil.copy2(src_img, dst_img)
+                    lbl_text = "\n".join(b.to_yolo_line() for b in boxes) + ("\n" if boxes else "")
+                    dst_lbl.write_text(lbl_text, encoding="utf-8")
+                    total_boxes += len(boxes)
+
+            _copy_split(train_items, "train")
+            _copy_split(val_items, "val")
+
+            data_yaml = {
+                "path": str(out_dir),
+                "train": "images/train",
+                "val": "images/val",
+                "nc": len(self._classes),
+                "names": {idx: name for idx, name in enumerate(self._classes)},
+            }
+            yaml_path = out_dir / "data.yaml"
+            yaml_path.write_text(
+                yaml.safe_dump(data_yaml, sort_keys=False, allow_unicode=True),
+                encoding="utf-8",
+            )
+
+            return {
+                "output_dir": str(out_dir),
+                "yaml_path": str(yaml_path),
+                "train_count": len(train_items),
+                "val_count": len(val_items),
+                "total_boxes": total_boxes,
+                "nc": len(self._classes),
+            }
+
+
+def create_app(store: AnnotationStore) -> Flask:
+    """Create and configure the Flask application."""
+    template_dir = Path(__file__).resolve().parent / "templates"
+    app = Flask(__name__, template_folder=str(template_dir))
+    app.config["JSON_SORT_KEYS"] = False
+
+    @app.get("/")
+    def index() -> str:
+        return render_template("index.html")
+
+    @app.get("/api/info")
+    def api_info() -> Response:
+        images = store.list_images()
+        labeled = sum(1 for img in images if img["status"] == "labeled")
+        empty = sum(1 for img in images if img["status"] == "empty")
+        total_boxes = sum(img["box_count"] for img in images)
+        return jsonify(
+            {
+                "images_dir": str(store.images_dir),
+                "labels_dir": str(store.labels_dir),
+                "classes_file": str(store.classes_file),
+                "total_images": len(images),
+                "labeled_images": labeled,
+                "empty_images": empty,
+                "total_boxes": total_boxes,
+                "classes": store.get_classes(),
+            }
+        )
+
+    @app.get("/api/images")
+    def api_images() -> Response:
+        return jsonify({"images": store.list_images()})
+
+    @app.post("/api/rescan")
+    def api_rescan() -> Response:
+        store.reload()
+        return jsonify(
+            {
+                "images": store.list_images(),
+                "classes": store.get_classes(),
+            }
+        )
+
+    @app.get("/api/image/<path:rel_path>")
+    def api_image(rel_path: str) -> Response:
+        try:
+            img_path = store.resolve_image_path(rel_path)
+        except ValueError:
+            return jsonify({"error": "Invalid image path"}), 400
+        except FileNotFoundError:
+            return jsonify({"error": "Image not found"}), 404
+        return send_file(img_path)
+
+    @app.get("/api/annotations/<path:rel_path>")
+    def api_get_annotations(rel_path: str) -> Response:
+        try:
+            payload = store.get_annotations(rel_path)
+        except ValueError:
+            return jsonify({"error": "Invalid image path"}), 400
+        except FileNotFoundError:
+            return jsonify({"error": "Image not found"}), 404
+        return jsonify(payload)
+
+    @app.put("/api/annotations/<path:rel_path>")
+    def api_save_annotations(rel_path: str) -> Response:
+        body = request.get_json(silent=True)
+        if not isinstance(body, dict) or not isinstance(body.get("boxes"), list):
+            return jsonify({"error": "Expected JSON object with 'boxes' array"}), 400
+        mark_empty = bool(body.get("mark_empty", False))
+        try:
+            result = store.save_annotations(rel_path, body["boxes"], mark_empty=mark_empty)
+        except FileNotFoundError:
+            return jsonify({"error": "Image not found"}), 404
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+        return jsonify(result)
+
+    @app.get("/api/classes")
+    def api_get_classes() -> Response:
+        return jsonify({"classes": store.get_classes()})
+
+    @app.post("/api/classes")
+    def api_add_class() -> Response:
+        body = request.get_json(silent=True) or {}
+        name = body.get("name", "")
+        if not isinstance(name, str):
+            return jsonify({"error": "Class name must be a string"}), 400
+        try:
+            classes = store.add_class(name)
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+        return jsonify({"classes": classes}), 201
+
+    @app.put("/api/classes/<int:class_id>")
+    def api_rename_class(class_id: int) -> Response:
+        body = request.get_json(silent=True) or {}
+        name = body.get("name", "")
+        if not isinstance(name, str):
+            return jsonify({"error": "Class name must be a string"}), 400
+        try:
+            classes = store.rename_class(class_id, name)
+        except IndexError as exc:
+            return jsonify({"error": str(exc)}), 404
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+        return jsonify({"classes": classes})
+
+    @app.delete("/api/classes/<int:class_id>")
+    def api_delete_class(class_id: int) -> Response:
+        force = request.args.get("force", "0").lower() in ("1", "true", "yes")
+        try:
+            classes = store.delete_class(class_id, force=force)
+        except IndexError as exc:
+            return jsonify({"error": str(exc)}), 404
+        except RuntimeError as exc:
+            return jsonify({"error": str(exc), "in_use": True}), 409
+        return jsonify({"classes": classes})
+
+    @app.post("/api/classes/load-coco")
+    def api_load_coco_classes() -> Response:
+        body = request.get_json(silent=True) or {}
+        remap = bool(body.get("remap", True))
+        result = store.load_coco_classes(remap_existing=remap)
+        return jsonify(result)
+
+    @app.post("/api/export")
+    def api_export() -> Response:
+        body = request.get_json(silent=True) or {}
+        output_dir = str(body.get("output_dir", "yolo_dataset"))
+        try:
+            val_ratio = float(body.get("val_ratio", 0.2))
+            seed = int(body.get("seed", 42))
+        except (TypeError, ValueError):
+            return jsonify({"error": "Invalid val_ratio or seed"}), 400
+        include_empty = bool(body.get("include_empty", True))
+        include_unlabeled = bool(body.get("include_unlabeled", False))
+        try:
+            summary = store.export_dataset(
+                output_dir_name=output_dir,
+                val_ratio=val_ratio,
+                include_empty=include_empty,
+                include_unlabeled=include_unlabeled,
+                seed=seed,
+            )
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+        return jsonify(summary)
+
+    return app
+
+
+def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Lightweight YOLO bounding-box annotation tool")
+    parser.add_argument(
+        "--images-dir",
+        type=Path,
+        default=Path.cwd(),
+        help="Directory containing images to annotate (default: current directory)",
+    )
+    parser.add_argument(
+        "--labels-dir",
+        type=Path,
+        default=None,
+        help="Directory where YOLO .txt labels are saved (default: <images-dir>/labels)",
+    )
+    parser.add_argument(
+        "--classes-file",
+        type=Path,
+        default=None,
+        help="Path to classes.txt (default: <images-dir>/classes.txt)",
+    )
+    parser.add_argument(
+        "--no-recursive",
+        action="store_true",
+        help="Only scan top-level images-dir instead of subdirectories",
+    )
+    parser.add_argument("--host", default="127.0.0.1", help="Host interface to bind (default: 127.0.0.1)")
+    parser.add_argument("--port", type=int, default=5050, help="Port to listen on (default: 5050)")
+    parser.add_argument(
+        "--no-browser",
+        action="store_true",
+        help="Do not automatically open the web browser on startup",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    args = parse_args(argv)
+    images_dir = args.images_dir.resolve()
+    if not images_dir.is_dir():
+        print(f"Error: images directory does not exist: {images_dir}")
+        return 1
+
+    store = AnnotationStore(
+        images_dir=images_dir,
+        labels_dir=args.labels_dir,
+        classes_file=args.classes_file,
+        recursive=not args.no_recursive,
+    )
+    app = create_app(store)
+
+    url = f"http://{args.host}:{args.port}"
+    print(f"YOLO Annotator running at {url}")
+    print(f"  Images : {store.images_dir} ({len(store.list_images())} found)")
+    print(f"  Labels : {store.labels_dir}")
+    print(f"  Classes: {store.classes_file} ({len(store.get_classes())} defined)")
+
+    if not args.no_browser:
+        threading.Timer(0.6, lambda: webbrowser.open(url)).start()
+
+    app.run(host=args.host, port=args.port, debug=False, threaded=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
