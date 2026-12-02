@@ -153,6 +153,8 @@ class AnnotationStore:
         classes_file: Optional[Path] = None,
         recursive: bool = True,
     ) -> None:
+        self._custom_labels_dir = labels_dir is not None
+        self._custom_classes_file = classes_file is not None
         self.images_dir = images_dir.resolve()
         self.labels_dir = (labels_dir if labels_dir is not None else self.images_dir / "labels").resolve()
         self.recursive = recursive
@@ -161,14 +163,47 @@ class AnnotationStore:
         if classes_file is not None:
             self.classes_file = classes_file.resolve()
         else:
-            root_classes = self.images_dir / "classes.txt"
-            label_classes = self.labels_dir / "classes.txt"
-            self.classes_file = label_classes if (not root_classes.exists() and label_classes.exists()) else root_classes
+            self.classes_file = self._resolve_default_classes_file()
 
         self._dim_cache: dict[str, tuple[int, int]] = {}
         self._images: list[str] = []
         self._classes: list[str] = []
         self.reload()
+
+    def _resolve_default_classes_file(self) -> Path:
+        root_classes = self.images_dir / "classes.txt"
+        label_classes = self.labels_dir / "classes.txt"
+        return label_classes if (not root_classes.exists() and label_classes.exists()) else root_classes
+
+    def set_images_dir(
+        self,
+        new_images_dir: Path,
+        recursive: Optional[bool] = None,
+    ) -> dict[str, Any]:
+        """Switch the active images directory and rescan images/labels/classes."""
+        resolved = new_images_dir.expanduser().resolve()
+        if not resolved.exists():
+            raise FileNotFoundError(f"Directory does not exist: {resolved}")
+        if not resolved.is_dir():
+            raise NotADirectoryError(f"Path is not a directory: {resolved}")
+
+        with self._lock:
+            self.images_dir = resolved
+            if not self._custom_labels_dir:
+                self.labels_dir = (self.images_dir / "labels").resolve()
+            if not self._custom_classes_file:
+                self.classes_file = self._resolve_default_classes_file()
+            if recursive is not None:
+                self.recursive = bool(recursive)
+            self._dim_cache.clear()
+            self.reload()
+            return {
+                "images_dir": str(self.images_dir),
+                "labels_dir": str(self.labels_dir),
+                "classes_file": str(self.classes_file),
+                "recursive": self.recursive,
+                "total_images": len(self._images),
+            }
 
     def reload(self) -> None:
         """Rescan images and reload classes.txt."""
@@ -738,6 +773,7 @@ def create_app(
                 "images_dir": str(store.images_dir),
                 "labels_dir": str(store.labels_dir),
                 "classes_file": str(store.classes_file),
+                "recursive": store.recursive,
                 "total_images": len(images),
                 "labeled_images": labeled,
                 "empty_images": empty,
@@ -874,6 +910,98 @@ def create_app(
         except ValueError as exc:
             return jsonify({"error": str(exc)}), 400
         return jsonify(summary)
+
+    @app.get("/api/folders")
+    def api_list_folders() -> Response:
+        raw_path = request.args.get("path", "").strip()
+        show_hidden = request.args.get("show_hidden", "0").lower() in ("1", "true", "yes")
+        target = Path(raw_path).expanduser() if raw_path else store.images_dir
+        try:
+            resolved = target.resolve()
+        except OSError as exc:
+            return jsonify({"error": f"Invalid path: {exc}"}), 400
+        if not resolved.exists() or not resolved.is_dir():
+            return jsonify({"error": f"Directory not found: {resolved}"}), 404
+
+        folders: list[dict[str, str]] = []
+        direct_images = 0
+        try:
+            entries = list(resolved.iterdir())
+        except PermissionError as exc:
+            return jsonify({"error": f"Permission denied: {exc}"}), 403
+
+        for entry in entries:
+            name = entry.name
+            if not show_hidden and name.startswith("."):
+                continue
+            try:
+                if entry.is_dir():
+                    folders.append({"name": name, "path": str(entry.resolve())})
+                elif entry.is_file() and entry.suffix.lower() in IMAGE_EXTENSIONS:
+                    direct_images += 1
+            except OSError:
+                continue
+
+        folders.sort(key=lambda item: _natural_sort_key(item["name"]))
+        parent = str(resolved.parent) if resolved.parent != resolved else None
+
+        shortcuts: list[dict[str, str]] = []
+        seen_paths: set[str] = set()
+        candidates = [
+            ("Current", store.images_dir),
+            ("App", Path(__file__).resolve().parent),
+            ("Home", Path.home()),
+        ]
+        for label, path_obj in candidates:
+            try:
+                p_str = str(path_obj.resolve())
+            except OSError:
+                continue
+            if p_str not in seen_paths and path_obj.is_dir():
+                seen_paths.add(p_str)
+                shortcuts.append({"label": label, "path": p_str})
+
+        return jsonify(
+            {
+                "current": str(resolved),
+                "parent": parent,
+                "direct_images": direct_images,
+                "folders": folders,
+                "shortcuts": shortcuts,
+            }
+        )
+
+    @app.post("/api/images-dir")
+    def api_set_images_dir() -> Response:
+        body = request.get_json(silent=True) or {}
+        raw_path = body.get("path")
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            return jsonify({"error": "Folder path is required"}), 400
+
+        recursive = body.get("recursive")
+        if recursive is not None:
+            recursive = bool(recursive)
+        run_auto = bool(body.get("auto_annotate", False))
+
+        try:
+            folder_info = store.set_images_dir(Path(raw_path), recursive=recursive)
+        except FileNotFoundError as exc:
+            return jsonify({"error": str(exc)}), 404
+        except (NotADirectoryError, PermissionError, OSError, ValueError) as exc:
+            return jsonify({"error": str(exc)}), 400
+
+        auto_summary: Optional[dict[str, Any]] = None
+        if run_auto and detector is not None:
+            auto_summary = store.auto_annotate(detector, overwrite=False)
+
+        return jsonify(
+            {
+                **folder_info,
+                "images": store.list_images(),
+                "classes": store.get_classes(),
+                "auto_annotate": auto_summary,
+            }
+        )
 
     @app.post("/api/auto-annotate")
     def api_auto_annotate() -> Response:

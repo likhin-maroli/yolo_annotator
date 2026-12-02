@@ -543,6 +543,71 @@
       word-break: break-all;
       display: none;
     }
+
+    .folder-bar {
+      padding: 6px 8px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      background: rgba(29, 34, 48, 0.55);
+    }
+
+    .folder-path {
+      flex: 1;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--muted);
+    }
+
+    .shortcut-chips {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-bottom: 10px;
+    }
+
+    .folder-path-row {
+      display: flex;
+      gap: 6px;
+      margin-bottom: 8px;
+    }
+
+    .folder-path-row input {
+      flex: 1;
+      min-width: 0;
+      font-family: var(--mono);
+      font-size: 11.5px;
+    }
+
+    .folder-browser-list {
+      height: 220px;
+      overflow-y: auto;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 4px;
+      margin-bottom: 10px;
+    }
+
+    .folder-entry {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 8px;
+      border-radius: 5px;
+      cursor: pointer;
+      font-family: var(--mono);
+      font-size: 12px;
+    }
+
+    .folder-entry:hover {
+      background: var(--panel-2);
+    }
   </style>
 </head>
 <body>
@@ -582,6 +647,7 @@
         </label>
         <button id="btnSave" class="primary" title="Save annotations (Ctrl+S)">Save</button>
         <button id="btnRescan" title="Rescan workspace for new images">Rescan</button>
+        <button id="btnAutoAnnotate" title="Run NCNN YOLO auto-annotation">Auto-Annotate</button>
         <button id="btnExport" title="Export train/val YOLO dataset + data.yaml">Export</button>
         <button id="btnHelp" title="Keyboard shortcuts (?)">?</button>
       </div>
@@ -592,6 +658,10 @@
         <div class="panel-header">
           <span>Images</span>
           <span id="imageCountLabel">0</span>
+        </div>
+        <div class="folder-bar">
+          <span class="folder-path" id="activeFolderLabel" title="Active images folder">...</span>
+          <button id="btnChooseFolder" type="button" style="padding:3px 8px; font-size:11px;" title="Choose folder containing images">Folder...</button>
         </div>
         <div class="filter-bar">
           <input type="text" id="searchInput" placeholder="Filter filename..." />
@@ -614,7 +684,8 @@
         </div>
         <div class="empty-stage" id="emptyStage" style="display:none;">
           <div style="font-size:15px; font-weight:600;">No images found</div>
-          <div>Add PNG/JPG images to the folder and click Rescan.</div>
+          <div>Add PNG/JPG images to the folder or choose another folder.</div>
+          <button id="btnEmptyChooseFolder" type="button" class="primary" style="margin-top:6px;">Choose Images Folder...</button>
         </div>
       </section>
 
@@ -651,6 +722,72 @@
   </div>
 
   <div class="toast" id="toast"></div>
+
+  <!-- Choose Folder Modal -->
+  <div class="modal-backdrop" id="folderModal">
+    <div class="modal" style="width: 520px;">
+      <h3>Choose Images Folder</h3>
+      <div class="shortcut-chips" id="folderShortcuts"></div>
+      <form class="folder-path-row" id="folderGoForm">
+        <input type="text" id="folderPathInput" placeholder="/path/to/images" />
+        <button type="submit">Go</button>
+      </form>
+      <div id="folderMetaInfo" style="font-size:11.5px; color: var(--muted); margin-bottom:6px;"></div>
+      <div class="folder-browser-list" id="folderBrowserList"></div>
+      <label class="checkbox-row">
+        <input type="checkbox" id="folderShowHidden" />
+        <span>Show hidden folders</span>
+      </label>
+      <label class="checkbox-row">
+        <input type="checkbox" id="folderRecursive" checked />
+        <span>Scan subfolders recursively</span>
+      </label>
+      <label class="checkbox-row" id="folderAutoAnnotateRow">
+        <input type="checkbox" id="folderAutoAnnotate" checked />
+        <span>Auto-annotate unlabeled images with NCNN (no auto-export)</span>
+      </label>
+      <div class="modal-actions">
+        <button id="btnCloseFolder" type="button">Cancel</button>
+        <button id="btnSelectFolder" type="button" class="primary">Use This Folder</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Auto-Annotate Modal -->
+  <div class="modal-backdrop" id="autoAnnotateModal">
+    <div class="modal">
+      <h3>NCNN Auto-Annotate</h3>
+      <div class="form-row">
+        <label>Configured NCNN Model</label>
+        <div id="ncnnModelInfo" style="font-family: var(--mono); font-size: 11px; color: var(--muted); word-break: break-all;">Not configured</div>
+      </div>
+      <div class="form-row">
+        <label for="autoScopeSelect">Target Scope</label>
+        <select id="autoScopeSelect">
+          <option value="unlabeled">Unlabeled images only (keep existing labels)</option>
+          <option value="single">Current image (overwrite)</option>
+          <option value="all">All images (overwrite existing labels)</option>
+        </select>
+      </div>
+      <div class="form-row">
+        <label for="autoConfInput">Confidence Threshold (0.01 – 1.0)</label>
+        <input type="number" id="autoConfInput" value="0.25" min="0.01" max="1" step="0.05" />
+      </div>
+      <div class="form-row">
+        <label for="autoIouInput">NMS IoU Threshold (0.01 – 1.0)</label>
+        <input type="number" id="autoIouInput" value="0.45" min="0.01" max="1" step="0.05" />
+      </div>
+      <label class="checkbox-row">
+        <input type="checkbox" id="autoMarkEmpty" />
+        <span>Mark 0-detection images as Empty BG</span>
+      </label>
+      <div class="export-result" id="autoAnnotateResult"></div>
+      <div class="modal-actions">
+        <button id="btnCloseAutoAnnotate">Close</button>
+        <button id="btnRunAutoAnnotate" class="primary">Run Auto-Annotate</button>
+      </div>
+    </div>
+  </div>
 
   <!-- Export Modal -->
   <div class="modal-backdrop" id="exportModal">
@@ -740,6 +877,10 @@
         offsetY: 0,
         spacePressed: false,
         drag: null,
+        ncnn: null,
+        imagesDir: "",
+        recursive: true,
+        browsingFolder: "",
       };
 
       // DOM elements
@@ -1378,6 +1519,14 @@
       async function init() {
         const info = await api("/api/info");
         state.classes = info.classes || [];
+        state.ncnn = info.ncnn || null;
+        state.imagesDir = info.images_dir || "";
+        state.recursive = info.recursive !== false;
+        updateActiveFolderLabel();
+        if (state.ncnn && state.ncnn.configured) {
+          const btnAuto = document.getElementById("btnAutoAnnotate");
+          btnAuto.title = `Run NCNN auto-annotation (${state.ncnn.model_path})`;
+        }
         await refreshImages();
         renderClasses();
         resizeCanvas();
@@ -1386,6 +1535,19 @@
         } else {
           emptyStage.style.display = "flex";
         }
+        const s = state.ncnn && state.ncnn.startup_summary;
+        if (s && s.annotated > 0) {
+          showToast(
+            `Auto-annotated ${s.annotated} image(s) (${s.total_boxes} boxes). Edit labels/boxes, then Export when ready.`,
+            4000
+          );
+        }
+      }
+
+      function updateActiveFolderLabel() {
+        const el = document.getElementById("activeFolderLabel");
+        el.textContent = state.imagesDir || "Unknown";
+        el.title = state.imagesDir || "";
       }
 
       // Canvas Mouse Events
@@ -1727,6 +1889,213 @@
         }
       };
 
+      // Folder Browser Modal
+      const folderModal = document.getElementById("folderModal");
+      const folderPathInput = document.getElementById("folderPathInput");
+      const folderShortcuts = document.getElementById("folderShortcuts");
+      const folderMetaInfo = document.getElementById("folderMetaInfo");
+      const folderBrowserList = document.getElementById("folderBrowserList");
+      const folderShowHidden = document.getElementById("folderShowHidden");
+      const folderRecursive = document.getElementById("folderRecursive");
+      const folderAutoAnnotate = document.getElementById("folderAutoAnnotate");
+      const folderAutoAnnotateRow = document.getElementById("folderAutoAnnotateRow");
+      const btnSelectFolder = document.getElementById("btnSelectFolder");
+
+      async function loadFolderListing(targetPath) {
+        const showHidden = folderShowHidden.checked ? "1" : "0";
+        const qs = new URLSearchParams();
+        if (targetPath) qs.set("path", targetPath);
+        qs.set("show_hidden", showHidden);
+        const data = await api(`/api/folders?${qs.toString()}`);
+        state.browsingFolder = data.current;
+        folderPathInput.value = data.current;
+        folderMetaInfo.textContent = `${data.direct_images} image(s) directly in this folder • ${data.folders.length} subfolder(s)`;
+
+        folderShortcuts.innerHTML = "";
+        (data.shortcuts || []).forEach(sc => {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.textContent = sc.label;
+          btn.title = sc.path;
+          btn.onclick = () => loadFolderListing(sc.path).catch(err => showToast(err.message));
+          folderShortcuts.appendChild(btn);
+        });
+
+        folderBrowserList.innerHTML = "";
+        if (data.parent) {
+          const upEl = document.createElement("div");
+          upEl.className = "folder-entry";
+          upEl.textContent = "📁 ..";
+          upEl.title = data.parent;
+          upEl.onclick = () => loadFolderListing(data.parent).catch(err => showToast(err.message));
+          folderBrowserList.appendChild(upEl);
+        }
+        if (data.folders.length === 0 && !data.parent) {
+          const emptyEl = document.createElement("div");
+          emptyEl.style.padding = "8px";
+          emptyEl.style.color = "var(--muted)";
+          emptyEl.textContent = "No subfolders";
+          folderBrowserList.appendChild(emptyEl);
+        }
+        data.folders.forEach(folder => {
+          const row = document.createElement("div");
+          row.className = "folder-entry";
+          row.textContent = `📁 ${folder.name}`;
+          row.title = folder.path;
+          row.onclick = () => loadFolderListing(folder.path).catch(err => showToast(err.message));
+          folderBrowserList.appendChild(row);
+        });
+      }
+
+      async function openFolderModal() {
+        if (state.dirty) await saveCurrentAnnotations(true);
+        folderRecursive.checked = state.recursive;
+        const hasNcnn = Boolean(state.ncnn && state.ncnn.configured);
+        folderAutoAnnotateRow.style.display = hasNcnn ? "flex" : "none";
+        folderAutoAnnotate.checked = hasNcnn;
+        folderModal.classList.add("open");
+        try {
+          await loadFolderListing(state.imagesDir || "");
+        } catch (err) {
+          showToast(err.message);
+        }
+      }
+
+      document.getElementById("btnChooseFolder").onclick = openFolderModal;
+      document.getElementById("btnEmptyChooseFolder").onclick = openFolderModal;
+      document.getElementById("btnCloseFolder").onclick = () => folderModal.classList.remove("open");
+      folderShowHidden.onchange = () => {
+        loadFolderListing(folderPathInput.value.trim()).catch(err => showToast(err.message));
+      };
+      document.getElementById("folderGoForm").onsubmit = async (e) => {
+        e.preventDefault();
+        try {
+          await loadFolderListing(folderPathInput.value.trim());
+        } catch (err) {
+          showToast(err.message);
+        }
+      };
+
+      btnSelectFolder.onclick = async () => {
+        const chosenPath = folderPathInput.value.trim() || state.browsingFolder;
+        if (!chosenPath) return;
+        btnSelectFolder.disabled = true;
+        const prevText = btnSelectFolder.textContent;
+        btnSelectFolder.textContent = "Loading...";
+        try {
+          const res = await api("/api/images-dir", {
+            method: "POST",
+            body: JSON.stringify({
+              path: chosenPath,
+              recursive: folderRecursive.checked,
+              auto_annotate: Boolean(state.ncnn && state.ncnn.configured && folderAutoAnnotate.checked),
+            }),
+          });
+          state.imagesDir = res.images_dir;
+          state.recursive = res.recursive;
+          state.images = res.images || [];
+          state.classes = res.classes || [];
+          state.currentIndex = -1;
+          state.currentImage = null;
+          state.imgElement = null;
+          state.boxes = [];
+          state.selectedBoxIdx = -1;
+          state.undoStack = [];
+          state.redoStack = [];
+          setDirty(false);
+          updateActiveFolderLabel();
+          renderClasses();
+          applyImageFilters();
+          if (state.filteredImages.length > 0) {
+            await selectImageByIndex(0);
+          } else {
+            emptyStage.style.display = "flex";
+            hudImage.textContent = "No image";
+            renderBoxList();
+            renderCanvas();
+          }
+          folderModal.classList.remove("open");
+          if (res.auto_annotate && res.auto_annotate.annotated > 0) {
+            showToast(
+              `Loaded ${state.images.length} images • Auto-annotated ${res.auto_annotate.annotated} (${res.auto_annotate.total_boxes} boxes)`,
+              3500
+            );
+          } else {
+            showToast(`Loaded folder: ${state.imagesDir} (${state.images.length} images)`);
+          }
+        } catch (err) {
+          showToast(`Folder error: ${err.message}`);
+        } finally {
+          btnSelectFolder.disabled = false;
+          btnSelectFolder.textContent = prevText;
+        }
+      };
+
+      // Auto-Annotate Modal
+      const autoAnnotateModal = document.getElementById("autoAnnotateModal");
+      const autoAnnotateResult = document.getElementById("autoAnnotateResult");
+      const ncnnModelInfo = document.getElementById("ncnnModelInfo");
+      const btnRunAutoAnnotate = document.getElementById("btnRunAutoAnnotate");
+
+      document.getElementById("btnAutoAnnotate").onclick = async () => {
+        if (state.dirty) await saveCurrentAnnotations(true);
+        autoAnnotateResult.style.display = "none";
+        if (state.ncnn && state.ncnn.configured) {
+          ncnnModelInfo.textContent = `${state.ncnn.model_path} (imgsz=${state.ncnn.imgsz})`;
+          ncnnModelInfo.style.color = "var(--green)";
+          document.getElementById("autoConfInput").value = String(state.ncnn.conf ?? 0.25);
+          document.getElementById("autoIouInput").value = String(state.ncnn.iou ?? 0.45);
+          btnRunAutoAnnotate.disabled = false;
+        } else {
+          ncnnModelInfo.textContent = "No NCNN model loaded. Start server with --ncnn-model <path> or place a *_ncnn_model folder in workspace.";
+          ncnnModelInfo.style.color = "var(--amber)";
+          btnRunAutoAnnotate.disabled = true;
+        }
+        autoAnnotateModal.classList.add("open");
+      };
+      document.getElementById("btnCloseAutoAnnotate").onclick = () => autoAnnotateModal.classList.remove("open");
+
+      btnRunAutoAnnotate.onclick = async () => {
+        const scope = document.getElementById("autoScopeSelect").value;
+        if (scope === "single" && !state.currentImage) {
+          showToast("No image selected");
+          return;
+        }
+        btnRunAutoAnnotate.disabled = true;
+        const prevText = btnRunAutoAnnotate.textContent;
+        btnRunAutoAnnotate.textContent = "Running...";
+        try {
+          const res = await api("/api/auto-annotate", {
+            method: "POST",
+            body: JSON.stringify({
+              scope,
+              path: state.currentImage ? state.currentImage.path : undefined,
+              conf: Number(document.getElementById("autoConfInput").value),
+              iou: Number(document.getElementById("autoIouInput").value),
+              mark_empty: document.getElementById("autoMarkEmpty").checked,
+            }),
+          });
+          state.classes = res.classes || state.classes;
+          renderClasses();
+          await refreshImages();
+          if (state.currentImage) {
+            await loadAnnotationsForCurrent();
+          }
+          autoAnnotateResult.style.display = "block";
+          autoAnnotateResult.textContent =
+            `Processed: ${res.processed} | Annotated: ${res.annotated} | Boxes: ${res.total_boxes}\n` +
+            `Skipped (already labeled): ${res.skipped} | 0 detections: ${res.zero_detections}\n` +
+            (res.errors && res.errors.length ? `Errors: ${res.errors.length}\n` : "") +
+            `Labels saved for editing — dataset was NOT exported.`;
+          showToast(`Auto-annotated ${res.annotated} image(s) (${res.total_boxes} boxes)`);
+        } catch (err) {
+          showToast(`Auto-annotate error: ${err.message}`);
+        } finally {
+          btnRunAutoAnnotate.disabled = !(state.ncnn && state.ncnn.configured);
+          btnRunAutoAnnotate.textContent = prevText;
+        }
+      };
+
       // Export Modal
       const exportModal = document.getElementById("exportModal");
       const exportResult = document.getElementById("exportResult");
@@ -1765,7 +2134,7 @@
       const helpModal = document.getElementById("helpModal");
       document.getElementById("btnHelp").onclick = () => helpModal.classList.add("open");
       document.getElementById("btnCloseHelp").onclick = () => helpModal.classList.remove("open");
-      [exportModal, helpModal].forEach(modal => {
+      [exportModal, helpModal, autoAnnotateModal, folderModal].forEach(modal => {
         modal.addEventListener("click", (e) => {
           if (e.target === modal) modal.classList.remove("open");
         });
@@ -1809,6 +2178,8 @@
         if (e.key === "Escape") {
           exportModal.classList.remove("open");
           helpModal.classList.remove("open");
+          autoAnnotateModal.classList.remove("open");
+          folderModal.classList.remove("open");
           return;
         }
 
