@@ -23,6 +23,8 @@ import yaml
 from flask import Flask, Response, jsonify, render_template, request, send_file
 from PIL import Image
 
+from ncnn_detector import Detection, NcnnYoloDetector, discover_ncnn_model
+
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".bmp", ".webp"}
 EXCLUDED_DIR_NAMES = {
     "__pycache__",
@@ -193,7 +195,7 @@ class AnnotationStore:
         name = dir_path.name
         if name.startswith("."):
             return True
-        if name in EXCLUDED_DIR_NAMES or name.startswith("yolo_dataset"):
+        if name in EXCLUDED_DIR_NAMES or name.startswith("yolo_dataset") or name.endswith("_ncnn_model") or name == "ncnn_model":
             return True
         return False
 
@@ -599,8 +601,122 @@ class AnnotationStore:
                 "nc": len(self._classes),
             }
 
+    def _resolve_detection_class_id(
+        self,
+        detection: Detection,
+        model_classes: list[str],
+    ) -> int:
+        """Map a detector class ID/name onto store._classes, extending classes.txt if needed."""
+        if not self._classes and model_classes:
+            self._classes = list(model_classes)
+            self._save_classes()
 
-def create_app(store: AnnotationStore) -> Flask:
+        cname = detection.class_name
+        if not cname and 0 <= detection.class_id < len(model_classes):
+            cname = model_classes[detection.class_id]
+
+        if cname:
+            key = cname.strip().lower()
+            for idx, existing in enumerate(self._classes):
+                if existing.strip().lower() == key:
+                    return idx
+            self._classes.append(cname.strip())
+            self._save_classes()
+            return len(self._classes) - 1
+
+        if detection.class_id >= len(self._classes):
+            while len(self._classes) <= detection.class_id:
+                self._classes.append(f"class_{len(self._classes)}")
+            self._save_classes()
+        return detection.class_id
+
+    def auto_annotate(
+        self,
+        detector: Any,
+        target_paths: Optional[list[str]] = None,
+        overwrite: bool = False,
+        conf_threshold: Optional[float] = None,
+        iou_threshold: Optional[float] = None,
+        mark_empty: bool = False,
+    ) -> dict[str, Any]:
+        """Run NCNN inference and save YOLO label files without exporting a dataset."""
+        with self._lock:
+            if target_paths is None:
+                candidates = list(self._images)
+            else:
+                candidates = []
+                for rel_path in target_paths:
+                    self.resolve_image_path(rel_path)
+                    candidates.append(rel_path)
+
+            model_classes = list(getattr(getattr(detector, "files", None), "class_names", []) or [])
+            if not self._classes and model_classes:
+                self._classes = list(model_classes)
+                self._save_classes()
+
+        processed = 0
+        annotated = 0
+        skipped = 0
+        zero_detections = 0
+        marked_empty = 0
+        total_boxes = 0
+        errors: list[dict[str, str]] = []
+
+        for rel_path in candidates:
+            with self._lock:
+                _, status = self._read_boxes_for_image(rel_path)
+                if not overwrite and status != "unlabeled":
+                    skipped += 1
+                    continue
+                img_path = self.resolve_image_path(rel_path)
+
+            processed += 1
+            try:
+                detections = detector.predict(
+                    img_path,
+                    conf_threshold=conf_threshold,
+                    iou_threshold=iou_threshold,
+                )
+            except Exception as exc:  # noqa: BLE001
+                errors.append({"path": rel_path, "error": str(exc)})
+                continue
+
+            with self._lock:
+                payload_boxes: list[dict[str, Any]] = []
+                for det in detections:
+                    target_cid = self._resolve_detection_class_id(det, model_classes)
+                    payload_boxes.append(det.to_box_payload(target_class_id=target_cid))
+
+                if payload_boxes:
+                    saved = self.save_annotations(rel_path, payload_boxes, mark_empty=False)
+                    annotated += 1
+                    total_boxes += saved["box_count"]
+                elif mark_empty:
+                    self.save_annotations(rel_path, [], mark_empty=True)
+                    marked_empty += 1
+                else:
+                    zero_detections += 1
+                    if overwrite:
+                        # Clear any stale label file when re-annotating finds nothing.
+                        self.save_annotations(rel_path, [], mark_empty=False)
+
+        return {
+            "processed": processed,
+            "annotated": annotated,
+            "skipped": skipped,
+            "zero_detections": zero_detections,
+            "marked_empty": marked_empty,
+            "total_boxes": total_boxes,
+            "classes": self.get_classes(),
+            "errors": errors,
+        }
+
+
+def create_app(
+    store: AnnotationStore,
+    detector: Optional[Any] = None,
+    startup_auto_annotate: Optional[dict[str, Any]] = None,
+) -> Flask:
     """Create and configure the Flask application."""
     template_dir = Path(__file__).resolve().parent / "templates"
     app = Flask(__name__, template_folder=str(template_dir))
@@ -616,6 +732,7 @@ def create_app(store: AnnotationStore) -> Flask:
         labeled = sum(1 for img in images if img["status"] == "labeled")
         empty = sum(1 for img in images if img["status"] == "empty")
         total_boxes = sum(img["box_count"] for img in images)
+        ncnn_files = getattr(detector, "files", None)
         return jsonify(
             {
                 "images_dir": str(store.images_dir),
@@ -626,6 +743,16 @@ def create_app(store: AnnotationStore) -> Flask:
                 "empty_images": empty,
                 "total_boxes": total_boxes,
                 "classes": store.get_classes(),
+                "ncnn": {
+                    "configured": detector is not None,
+                    "model_path": str(ncnn_files.param_path.parent) if ncnn_files is not None else None,
+                    "param_file": str(ncnn_files.param_path) if ncnn_files is not None else None,
+                    "conf": getattr(detector, "conf_threshold", None),
+                    "iou": getattr(detector, "iou_threshold", None),
+                    "imgsz": getattr(detector, "imgsz", None),
+                    "classes": list(ncnn_files.class_names) if ncnn_files is not None else [],
+                    "startup_summary": startup_auto_annotate,
+                },
             }
         )
 
@@ -748,6 +875,68 @@ def create_app(store: AnnotationStore) -> Flask:
             return jsonify({"error": str(exc)}), 400
         return jsonify(summary)
 
+    @app.post("/api/auto-annotate")
+    def api_auto_annotate() -> Response:
+        if detector is None:
+            return (
+                jsonify(
+                    {
+                        "error": (
+                            "No NCNN model configured. Start with --ncnn-model <path> "
+                            "or place a *_ncnn_model folder in the workspace."
+                        )
+                    }
+                ),
+                400,
+            )
+
+        body = request.get_json(silent=True) or {}
+        scope = str(body.get("scope", "unlabeled")).strip().lower()
+        if scope not in {"unlabeled", "all", "single"}:
+            return jsonify({"error": "scope must be 'unlabeled', 'all', or 'single'"}), 400
+
+        conf_raw = body.get("conf")
+        iou_raw = body.get("iou")
+        try:
+            conf = float(conf_raw) if conf_raw is not None else None
+            iou = float(iou_raw) if iou_raw is not None else None
+        except (TypeError, ValueError):
+            return jsonify({"error": "Invalid conf or iou threshold"}), 400
+
+        if conf is not None and not (0.0 < conf <= 1.0):
+            return jsonify({"error": "conf must be in (0.0, 1.0]"}), 400
+        if iou is not None and not (0.0 < iou <= 1.0):
+            return jsonify({"error": "iou must be in (0.0, 1.0]"}), 400
+
+        mark_empty = bool(body.get("mark_empty", False))
+        target_paths: Optional[list[str]] = None
+        overwrite = bool(body.get("overwrite", False))
+
+        if scope == "single":
+            rel_path = body.get("path")
+            if not isinstance(rel_path, str) or not rel_path.strip():
+                return jsonify({"error": "path is required when scope='single'"}), 400
+            target_paths = [rel_path]
+            overwrite = True
+        elif scope == "all":
+            overwrite = True
+
+        try:
+            summary = store.auto_annotate(
+                detector=detector,
+                target_paths=target_paths,
+                overwrite=overwrite,
+                conf_threshold=conf,
+                iou_threshold=iou,
+                mark_empty=mark_empty,
+            )
+        except ValueError:
+            return jsonify({"error": "Invalid image path"}), 400
+        except FileNotFoundError:
+            return jsonify({"error": "Image not found"}), 404
+
+        return jsonify(summary)
+
     return app
 
 
@@ -783,6 +972,46 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         action="store_true",
         help="Do not automatically open the web browser on startup",
     )
+    parser.add_argument(
+        "--ncnn-model",
+        type=Path,
+        default=None,
+        help="Path to NCNN model directory (*_ncnn_model) or .param file for startup auto-annotation",
+    )
+    parser.add_argument(
+        "--ncnn-conf",
+        type=float,
+        default=0.25,
+        help="Confidence threshold for NCNN auto-annotation (default: 0.25)",
+    )
+    parser.add_argument(
+        "--ncnn-iou",
+        type=float,
+        default=0.45,
+        help="NMS IoU threshold for NCNN auto-annotation (default: 0.45)",
+    )
+    parser.add_argument(
+        "--ncnn-imgsz",
+        type=int,
+        default=None,
+        help="Input image size for NCNN inference (default: metadata.yaml imgsz or 640)",
+    )
+    parser.add_argument(
+        "--ncnn-classes",
+        type=Path,
+        default=None,
+        help="Optional classes file (.txt or .yaml) for the NCNN model",
+    )
+    parser.add_argument(
+        "--no-auto-annotate",
+        action="store_true",
+        help="Skip automatic NCNN annotation on startup (still allows running it from the UI)",
+    )
+    parser.add_argument(
+        "--auto-annotate-overwrite",
+        action="store_true",
+        help="Overwrite existing label files during startup auto-annotation",
+    )
     return parser.parse_args(argv)
 
 
@@ -793,19 +1022,70 @@ def main(argv: Optional[list[str]] = None) -> int:
         print(f"Error: images directory does not exist: {images_dir}")
         return 1
 
+    if not (0.0 < args.ncnn_conf <= 1.0):
+        print(f"Error: --ncnn-conf must be in (0.0, 1.0], got {args.ncnn_conf}")
+        return 1
+    if not (0.0 < args.ncnn_iou <= 1.0):
+        print(f"Error: --ncnn-iou must be in (0.0, 1.0], got {args.ncnn_iou}")
+        return 1
+
     store = AnnotationStore(
         images_dir=images_dir,
         labels_dir=args.labels_dir,
         classes_file=args.classes_file,
         recursive=not args.no_recursive,
     )
-    app = create_app(store)
+
+    explicit_model = args.ncnn_model is not None
+    model_path = args.ncnn_model or discover_ncnn_model(
+        [images_dir, Path(__file__).resolve().parent]
+    )
+    detector: Optional[NcnnYoloDetector] = None
+    startup_summary: Optional[dict[str, Any]] = None
+
+    if model_path is not None:
+        try:
+            detector = NcnnYoloDetector(
+                model_path=model_path,
+                conf_threshold=args.ncnn_conf,
+                iou_threshold=args.ncnn_iou,
+                imgsz=args.ncnn_imgsz,
+                classes_path=args.ncnn_classes,
+            )
+        except Exception as exc:  # noqa: BLE001
+            if explicit_model:
+                print(f"Error loading NCNN model '{model_path}': {exc}")
+                return 1
+            print(f"Warning: skipping auto-discovered NCNN model '{model_path}': {exc}")
+
+    if detector is not None and not args.no_auto_annotate:
+        print(
+            f"Auto-annotating with NCNN model: {detector.files.param_path} "
+            f"(imgsz={detector.imgsz}, conf={detector.conf_threshold})"
+        )
+        startup_summary = store.auto_annotate(
+            detector=detector,
+            overwrite=args.auto_annotate_overwrite,
+        )
+        print(
+            f"  Auto-annotate: {startup_summary['annotated']} image(s) labeled "
+            f"({startup_summary['total_boxes']} boxes), "
+            f"{startup_summary['skipped']} skipped, "
+            f"{startup_summary['zero_detections']} with 0 detections "
+            f"(no auto-export; edit in UI and export when ready)"
+        )
+        if startup_summary["errors"]:
+            print(f"  Auto-annotate errors: {len(startup_summary['errors'])}")
+
+    app = create_app(store, detector=detector, startup_auto_annotate=startup_summary)
 
     url = f"http://{args.host}:{args.port}"
     print(f"YOLO Annotator running at {url}")
     print(f"  Images : {store.images_dir} ({len(store.list_images())} found)")
     print(f"  Labels : {store.labels_dir}")
     print(f"  Classes: {store.classes_file} ({len(store.get_classes())} defined)")
+    if detector is not None:
+        print(f"  NCNN   : {detector.files.param_path}")
 
     if not args.no_browser:
         threading.Timer(0.6, lambda: webbrowser.open(url)).start()
