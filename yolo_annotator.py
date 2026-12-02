@@ -14,7 +14,9 @@ import random
 import re
 import shutil
 import threading
+from urllib.parse import quote
 import webbrowser
+import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
@@ -546,6 +548,7 @@ class AnnotationStore:
         include_empty: bool = True,
         include_unlabeled: bool = False,
         seed: int = 42,
+        create_zip: bool = False,
     ) -> dict[str, Any]:
         """Export an Ultralytics-ready train/val dataset with data.yaml."""
         clean_name = output_dir_name.strip() or "yolo_dataset"
@@ -627,9 +630,24 @@ class AnnotationStore:
                 encoding="utf-8",
             )
 
+            zip_path: Optional[Path] = None
+            if create_zip:
+                zip_path = (out_dir.parent / f"{out_dir.name}.zip").resolve()
+                if not zip_path.is_relative_to(self.images_dir):
+                    raise ValueError("Zip output must be inside images_dir")
+                tmp_zip = zip_path.with_suffix(".zip.tmp")
+                with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                    for file_path in sorted(out_dir.rglob("*")):
+                        if file_path.is_file():
+                            arcname = file_path.relative_to(out_dir.parent).as_posix()
+                            zf.write(file_path, arcname=arcname)
+                tmp_zip.replace(zip_path)
+
             return {
                 "output_dir": str(out_dir),
                 "yaml_path": str(yaml_path),
+                "zip_path": str(zip_path) if zip_path is not None else None,
+                "zip_name": zip_path.name if zip_path is not None else None,
                 "train_count": len(train_items),
                 "val_count": len(val_items),
                 "total_boxes": total_boxes,
@@ -899,6 +917,7 @@ def create_app(
             return jsonify({"error": "Invalid val_ratio or seed"}), 400
         include_empty = bool(body.get("include_empty", True))
         include_unlabeled = bool(body.get("include_unlabeled", False))
+        create_zip = bool(body.get("create_zip", False))
         try:
             summary = store.export_dataset(
                 output_dir_name=output_dir,
@@ -906,10 +925,27 @@ def create_app(
                 include_empty=include_empty,
                 include_unlabeled=include_unlabeled,
                 seed=seed,
+                create_zip=create_zip,
             )
         except ValueError as exc:
             return jsonify({"error": str(exc)}), 400
+        if summary.get("zip_name"):
+            zip_rel = Path(summary["zip_path"]).relative_to(store.images_dir).as_posix()
+            summary["download_url"] = f"/api/export/download/{quote(zip_rel, safe='/')}"
         return jsonify(summary)
+
+    @app.get("/api/export/download/<path:rel_path>")
+    def api_download_export_zip(rel_path: str) -> Response:
+        clean_rel = rel_path.lstrip("/")
+        candidate = (store.images_dir / clean_rel).resolve()
+        if (
+            not candidate.is_relative_to(store.images_dir)
+            or candidate == store.images_dir
+            or candidate.suffix.lower() != ".zip"
+            or not candidate.is_file()
+        ):
+            return jsonify({"error": "Export zip not found"}), 404
+        return send_file(candidate, as_attachment=True, download_name=candidate.name)
 
     @app.get("/api/folders")
     def api_list_folders() -> Response:

@@ -813,9 +813,14 @@
         <input type="checkbox" id="exportIncludeUnlabeled" />
         <span>Include Unlabeled images (as empty .txt)</span>
       </label>
+      <label class="checkbox-row">
+        <input type="checkbox" id="exportCreateZip" checked />
+        <span>Also export as .zip archive (for download / Colab)</span>
+      </label>
       <div class="export-result" id="exportResult"></div>
       <div class="modal-actions">
         <button id="btnCloseExport">Close</button>
+        <a id="btnDownloadExportZip" href="#" download style="display:none; text-decoration:none;"><button type="button" class="primary">Download ZIP</button></a>
         <button id="btnRunExport" class="primary">Export Dataset</button>
       </div>
     </div>
@@ -2099,14 +2104,17 @@
       // Export Modal
       const exportModal = document.getElementById("exportModal");
       const exportResult = document.getElementById("exportResult");
+      const btnDownloadExportZip = document.getElementById("btnDownloadExportZip");
       document.getElementById("btnExport").onclick = async () => {
         if (state.dirty) await saveCurrentAnnotations(true);
         exportResult.style.display = "none";
+        btnDownloadExportZip.style.display = "none";
         exportModal.classList.add("open");
       };
       document.getElementById("btnCloseExport").onclick = () => exportModal.classList.remove("open");
       document.getElementById("btnRunExport").onclick = async () => {
         try {
+          const createZip = document.getElementById("exportCreateZip").checked;
           const res = await api("/api/export", {
             method: "POST",
             body: JSON.stringify({
@@ -2115,6 +2123,7 @@
               seed: Number(document.getElementById("exportSeed").value),
               include_empty: document.getElementById("exportIncludeEmpty").checked,
               include_unlabeled: document.getElementById("exportIncludeUnlabeled").checked,
+              create_zip: createZip,
             }),
           });
           exportResult.style.display = "block";
@@ -2122,9 +2131,17 @@
             `Exported successfully!\n` +
             `Train images: ${res.train_count} | Val images: ${res.val_count} | Boxes: ${res.total_boxes}\n` +
             `Classes (${res.nc})\n` +
-            `data.yaml: ${res.yaml_path}\n\n` +
-            `Train command:\n` +
+            `data.yaml: ${res.yaml_path}\n` +
+            (res.zip_path ? `ZIP archive: ${res.zip_path}\n` : "") +
+            `\nTrain command:\n` +
             `yolo detect train data="${res.yaml_path}" model=yolo11n.pt epochs=50 imgsz=640`;
+          if (res.download_url) {
+            btnDownloadExportZip.href = res.download_url;
+            btnDownloadExportZip.download = res.zip_name || "yolo_dataset.zip";
+            btnDownloadExportZip.style.display = "inline-block";
+          } else {
+            btnDownloadExportZip.style.display = "none";
+          }
         } catch (err) {
           showToast(`Export error: ${err.message}`);
         }
