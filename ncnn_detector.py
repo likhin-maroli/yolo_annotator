@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+import sys
 from typing import Any, Iterable, Optional
 
 import cv2
@@ -457,6 +458,29 @@ def decode_yolo_output(
     return detections
 
 
+def _import_ncnn_module() -> Any:
+    """Import ``ncnn``, falling back to a local ``.venv`` site-packages if present."""
+    try:
+        import ncnn as imported_ncnn  # type: ignore[import-not-found]
+
+        return imported_ncnn
+    except ImportError:
+        py_tag = f"python{sys.version_info.major}.{sys.version_info.minor}"
+        local_site = Path(__file__).resolve().parent / ".venv" / "lib" / py_tag / "site-packages"
+        if local_site.is_dir() and str(local_site) not in sys.path:
+            sys.path.append(str(local_site))
+            try:
+                import ncnn as imported_ncnn  # type: ignore[import-not-found]
+
+                return imported_ncnn
+            except ImportError:
+                pass
+        raise RuntimeError(
+            "Python package 'ncnn' is required for NCNN auto-annotation. "
+            "Run with .venv/bin/python or install it with: .venv/bin/pip install ncnn"
+        )
+
+
 class NcnnYoloDetector:
     """Runs YOLO object detection on an NCNN ``.param``/``.bin`` model."""
 
@@ -470,14 +494,7 @@ class NcnnYoloDetector:
         ncnn_module: Any = None,
     ) -> None:
         if ncnn_module is None:
-            try:
-                import ncnn as imported_ncnn  # type: ignore[import-not-found]
-            except ImportError as exc:
-                raise RuntimeError(
-                    "Python package 'ncnn' is required for NCNN auto-annotation. "
-                    "Install it with: /bin/python -m pip install ncnn"
-                ) from exc
-            ncnn_module = imported_ncnn
+            ncnn_module = _import_ncnn_module()
 
         self._ncnn = ncnn_module
         self.files = resolve_ncnn_model_files(model_path, classes_path=classes_path)
