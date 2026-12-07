@@ -118,7 +118,7 @@ Upload the downloaded `yolo_dataset.zip` to Colab and run:
 
 from ultralytics import YOLO
 
-model = YOLO("yolo11n.pt")
+model = YOLO("yolo26n.pt")
 model.train(
     data="/content/yolo_dataset/data.yaml",
     epochs=50,
