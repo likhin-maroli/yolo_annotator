@@ -26,7 +26,7 @@ Everything—selecting your images folder, choosing an NCNN model folder, pre-an
 ### 1. Clone the repository
 
 ```bash
-git clone <your-repo-url>
+git clone https://github.com/likhin-maroli/yolo_annotator
 cd yolo_annotator
 ```
 
