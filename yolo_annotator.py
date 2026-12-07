@@ -549,6 +549,7 @@ class AnnotationStore:
         include_unlabeled: bool = False,
         seed: int = 42,
         create_zip: bool = False,
+        include_path: bool = False,
     ) -> dict[str, Any]:
         """Export an Ultralytics-ready train/val dataset with data.yaml."""
         clean_name = output_dir_name.strip() or "yolo_dataset"
@@ -617,13 +618,17 @@ class AnnotationStore:
             _copy_split(train_items, "train")
             _copy_split(val_items, "val")
 
-            data_yaml = {
-                "path": str(out_dir),
-                "train": "images/train",
-                "val": "images/val",
-                "nc": len(self._classes),
-                "names": {idx: name for idx, name in enumerate(self._classes)},
-            }
+            data_yaml: dict[str, Any] = {}
+            if include_path:
+                data_yaml["path"] = str(out_dir)
+            data_yaml.update(
+                {
+                    "train": "images/train",
+                    "val": "images/val",
+                    "nc": len(self._classes),
+                    "names": {idx: name for idx, name in enumerate(self._classes)},
+                }
+            )
             yaml_path = out_dir / "data.yaml"
             yaml_path.write_text(
                 yaml.safe_dump(data_yaml, sort_keys=False, allow_unicode=True),
@@ -765,6 +770,26 @@ class AnnotationStore:
         }
 
 
+def _has_ncnn_files(folder: Path) -> bool:
+    """Return True if folder directly contains at least one .param and .bin file."""
+    try:
+        has_param = False
+        has_bin = False
+        for entry in folder.iterdir():
+            if not entry.is_file():
+                continue
+            suffix = entry.suffix.lower()
+            if suffix == ".param":
+                has_param = True
+            elif suffix == ".bin":
+                has_bin = True
+            if has_param and has_bin:
+                return True
+    except OSError:
+        return False
+    return False
+
+
 def create_app(
     store: AnnotationStore,
     detector: Optional[Any] = None,
@@ -774,6 +799,26 @@ def create_app(
     template_dir = Path(__file__).resolve().parent / "templates"
     app = Flask(__name__, template_folder=str(template_dir))
     app.config["JSON_SORT_KEYS"] = False
+    ncnn_lock = threading.RLock()
+    ncnn_state: dict[str, Any] = {
+        "detector": detector,
+        "startup_summary": startup_auto_annotate,
+    }
+
+    def _build_ncnn_info() -> dict[str, Any]:
+        with ncnn_lock:
+            active = ncnn_state["detector"]
+            ncnn_files = getattr(active, "files", None)
+            return {
+                "configured": active is not None,
+                "model_path": str(ncnn_files.param_path.parent) if ncnn_files is not None else None,
+                "param_file": str(ncnn_files.param_path) if ncnn_files is not None else None,
+                "conf": getattr(active, "conf_threshold", None),
+                "iou": getattr(active, "iou_threshold", None),
+                "imgsz": getattr(active, "imgsz", None),
+                "classes": list(ncnn_files.class_names) if ncnn_files is not None else [],
+                "startup_summary": ncnn_state["startup_summary"],
+            }
 
     @app.get("/")
     def index() -> str:
@@ -785,7 +830,6 @@ def create_app(
         labeled = sum(1 for img in images if img["status"] == "labeled")
         empty = sum(1 for img in images if img["status"] == "empty")
         total_boxes = sum(img["box_count"] for img in images)
-        ncnn_files = getattr(detector, "files", None)
         return jsonify(
             {
                 "images_dir": str(store.images_dir),
@@ -797,16 +841,7 @@ def create_app(
                 "empty_images": empty,
                 "total_boxes": total_boxes,
                 "classes": store.get_classes(),
-                "ncnn": {
-                    "configured": detector is not None,
-                    "model_path": str(ncnn_files.param_path.parent) if ncnn_files is not None else None,
-                    "param_file": str(ncnn_files.param_path) if ncnn_files is not None else None,
-                    "conf": getattr(detector, "conf_threshold", None),
-                    "iou": getattr(detector, "iou_threshold", None),
-                    "imgsz": getattr(detector, "imgsz", None),
-                    "classes": list(ncnn_files.class_names) if ncnn_files is not None else [],
-                    "startup_summary": startup_auto_annotate,
-                },
+                "ncnn": _build_ncnn_info(),
             }
         )
 
@@ -918,6 +953,7 @@ def create_app(
         include_empty = bool(body.get("include_empty", True))
         include_unlabeled = bool(body.get("include_unlabeled", False))
         create_zip = bool(body.get("create_zip", False))
+        include_path = bool(body.get("include_path", False))
         try:
             summary = store.export_dataset(
                 output_dir_name=output_dir,
@@ -926,6 +962,7 @@ def create_app(
                 include_unlabeled=include_unlabeled,
                 seed=seed,
                 create_zip=create_zip,
+                include_path=include_path,
             )
         except ValueError as exc:
             return jsonify({"error": str(exc)}), 400
@@ -959,7 +996,7 @@ def create_app(
         if not resolved.exists() or not resolved.is_dir():
             return jsonify({"error": f"Directory not found: {resolved}"}), 404
 
-        folders: list[dict[str, str]] = []
+        folders: list[dict[str, Any]] = []
         direct_images = 0
         try:
             entries = list(resolved.iterdir())
@@ -972,7 +1009,14 @@ def create_app(
                 continue
             try:
                 if entry.is_dir():
-                    folders.append({"name": name, "path": str(entry.resolve())})
+                    resolved_entry = entry.resolve()
+                    folders.append(
+                        {
+                            "name": name,
+                            "path": str(resolved_entry),
+                            "has_ncnn": _has_ncnn_files(resolved_entry),
+                        }
+                    )
                 elif entry.is_file() and entry.suffix.lower() in IMAGE_EXTENSIONS:
                     direct_images += 1
             except OSError:
@@ -988,6 +1032,12 @@ def create_app(
             ("App", Path(__file__).resolve().parent),
             ("Home", Path.home()),
         ]
+        with ncnn_lock:
+            active_det = ncnn_state["detector"]
+            active_files = getattr(active_det, "files", None)
+            if active_files is not None:
+                candidates.insert(1, ("NCNN Model", active_files.param_path.parent))
+
         for label, path_obj in candidates:
             try:
                 p_str = str(path_obj.resolve())
@@ -1002,6 +1052,7 @@ def create_app(
                 "current": str(resolved),
                 "parent": parent,
                 "direct_images": direct_images,
+                "has_ncnn_model": _has_ncnn_files(resolved),
                 "folders": folders,
                 "shortcuts": shortcuts,
             }
@@ -1027,8 +1078,10 @@ def create_app(
             return jsonify({"error": str(exc)}), 400
 
         auto_summary: Optional[dict[str, Any]] = None
-        if run_auto and detector is not None:
-            auto_summary = store.auto_annotate(detector, overwrite=False)
+        with ncnn_lock:
+            active_detector = ncnn_state["detector"]
+        if run_auto and active_detector is not None:
+            auto_summary = store.auto_annotate(active_detector, overwrite=False)
 
         return jsonify(
             {
@@ -1039,15 +1092,78 @@ def create_app(
             }
         )
 
+    @app.post("/api/ncnn-model")
+    def api_set_ncnn_model() -> Response:
+        body = request.get_json(silent=True) or {}
+        raw_path = body.get("path")
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            return jsonify({"error": "NCNN model folder or .param path is required"}), 400
+
+        with ncnn_lock:
+            prev_det = ncnn_state["detector"]
+            default_conf = getattr(prev_det, "conf_threshold", 0.25)
+            default_iou = getattr(prev_det, "iou_threshold", 0.45)
+
+        try:
+            conf = float(body.get("conf", default_conf)) if body.get("conf") is not None else float(default_conf)
+            iou = float(body.get("iou", default_iou)) if body.get("iou") is not None else float(default_iou)
+            imgsz_raw = body.get("imgsz")
+            imgsz = int(imgsz_raw) if imgsz_raw is not None else None
+        except (TypeError, ValueError):
+            return jsonify({"error": "Invalid conf, iou, or imgsz parameter"}), 400
+
+        if not (0.0 < conf <= 1.0):
+            return jsonify({"error": "conf must be in (0.0, 1.0]"}), 400
+        if not (0.0 < iou <= 1.0):
+            return jsonify({"error": "iou must be in (0.0, 1.0]"}), 400
+        if imgsz is not None and imgsz <= 0:
+            return jsonify({"error": "imgsz must be a positive integer"}), 400
+
+        classes_raw = body.get("classes_path")
+        classes_path = Path(classes_raw) if isinstance(classes_raw, str) and classes_raw.strip() else None
+
+        try:
+            new_detector = NcnnYoloDetector(
+                model_path=Path(raw_path),
+                conf_threshold=conf,
+                iou_threshold=iou,
+                imgsz=imgsz,
+                classes_path=classes_path,
+            )
+        except FileNotFoundError as exc:
+            return jsonify({"error": str(exc)}), 404
+        except (ValueError, RuntimeError, OSError) as exc:
+            return jsonify({"error": str(exc)}), 400
+
+        with ncnn_lock:
+            ncnn_state["detector"] = new_detector
+            ncnn_state["startup_summary"] = None
+
+        run_auto = bool(body.get("auto_annotate", False))
+        auto_summary: Optional[dict[str, Any]] = None
+        if run_auto:
+            auto_summary = store.auto_annotate(new_detector, overwrite=False)
+
+        payload: dict[str, Any] = {
+            "ncnn": _build_ncnn_info(),
+            "auto_annotate": auto_summary,
+        }
+        if run_auto:
+            payload["images"] = store.list_images()
+            payload["classes"] = store.get_classes()
+        return jsonify(payload)
+
     @app.post("/api/auto-annotate")
     def api_auto_annotate() -> Response:
-        if detector is None:
+        with ncnn_lock:
+            active_detector = ncnn_state["detector"]
+        if active_detector is None:
             return (
                 jsonify(
                     {
                         "error": (
-                            "No NCNN model configured. Start with --ncnn-model <path> "
-                            "or place a *_ncnn_model folder in the workspace."
+                            "No NCNN model configured. Choose an NCNN model folder in the UI, "
+                            "start with --ncnn-model <path>, or place a *_ncnn_model folder in the workspace."
                         )
                     }
                 ),
@@ -1087,7 +1203,7 @@ def create_app(
 
         try:
             summary = store.auto_annotate(
-                detector=detector,
+                detector=active_detector,
                 target_paths=target_paths,
                 overwrite=overwrite,
                 conf_threshold=conf,
