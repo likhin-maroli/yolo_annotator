@@ -813,12 +813,29 @@
         <input type="text" id="exportDirInput" value="yolo_dataset" />
       </div>
       <div class="form-row">
-        <label for="exportValRatio">Validation Split Ratio (0.0 – 0.9)</label>
-        <input type="number" id="exportValRatio" value="0.2" min="0" max="0.9" step="0.05" />
+        <label for="exportValMode">Validation Set Source</label>
+        <select id="exportValMode">
+          <option value="split">Split from current dataset</option>
+          <option value="external">Separate pre-labelled folder</option>
+        </select>
       </div>
-      <div class="form-row">
-        <label for="exportSeed">Random Seed</label>
-        <input type="number" id="exportSeed" value="42" step="1" />
+      <div id="exportSplitOptions">
+        <div class="form-row">
+          <label for="exportValRatio">Validation Split Ratio (0.0 – 0.9)</label>
+          <input type="number" id="exportValRatio" value="0.2" min="0" max="0.9" step="0.05" />
+        </div>
+        <div class="form-row">
+          <label for="exportSeed">Random Seed</label>
+          <input type="number" id="exportSeed" value="42" step="1" />
+        </div>
+      </div>
+      <div class="form-row" id="exportExternalValRow" style="display:none;">
+        <label for="exportValDirInput">Validation Dataset Folder</label>
+        <div style="display:flex; gap:6px;">
+          <input type="text" id="exportValDirInput" placeholder="/path/to/prelabelled_val_dataset" style="flex:1; min-width:0; font-family: var(--mono); font-size: 11.5px;" />
+          <button id="btnBrowseValDir" type="button">Browse...</button>
+        </div>
+        <span style="font-size:11px; color: var(--muted);">All eligible images here go to <b>train</b>; images &amp; labels from the chosen folder go to <b>val</b>.</span>
       </div>
       <label class="checkbox-row">
         <input type="checkbox" id="exportIncludeEmpty" checked />
@@ -905,8 +922,9 @@
         imagesDir: "",
         recursive: true,
         browsingFolder: "",
-        folderModalMode: "images", // "images" | "ncnn"
+        folderModalMode: "images", // "images" | "ncnn" | "val"
         returnToAutoAnnotate: false,
+        returnToExport: false,
       };
 
       // DOM elements
@@ -2001,12 +2019,16 @@
         });
       }
 
-      async function openFolderModal(mode = "images", fromAutoAnnotate = false) {
+      async function openFolderModal(mode = "images", returnTo = null) {
         if (state.dirty) await saveCurrentAnnotations(true);
         state.folderModalMode = mode;
-        state.returnToAutoAnnotate = fromAutoAnnotate;
-        if (fromAutoAnnotate) {
+        state.returnToAutoAnnotate = returnTo === "autoAnnotate";
+        state.returnToExport = returnTo === "export";
+        if (state.returnToAutoAnnotate) {
           autoAnnotateModal.classList.remove("open");
+        }
+        if (state.returnToExport) {
+          exportModal.classList.remove("open");
         }
 
         if (mode === "ncnn") {
@@ -2017,6 +2039,12 @@
           folderAutoAnnotateLabel.textContent = "Auto-annotate unlabeled images now (no auto-export)";
           folderAutoAnnotate.checked = false;
           btnSelectFolder.textContent = "Use NCNN Model";
+        } else if (mode === "val") {
+          folderModalTitle.textContent = "Choose Pre-labelled Validation Folder";
+          folderPathInput.placeholder = "/path/to/val_dataset";
+          folderRecursiveRow.style.display = "none";
+          folderAutoAnnotateRow.style.display = "none";
+          btnSelectFolder.textContent = "Use Validation Folder";
         } else {
           folderModalTitle.textContent = "Choose Images Folder";
           folderPathInput.placeholder = "/path/to/images";
@@ -2030,9 +2058,12 @@
         }
 
         folderModal.classList.add("open");
-        const startPath = mode === "ncnn"
-          ? ((state.ncnn && state.ncnn.model_path) || state.imagesDir || "")
-          : (state.imagesDir || "");
+        let startPath = state.imagesDir || "";
+        if (mode === "ncnn") {
+          startPath = (state.ncnn && state.ncnn.model_path) || state.imagesDir || "";
+        } else if (mode === "val") {
+          startPath = document.getElementById("exportValDirInput").value.trim() || state.imagesDir || "";
+        }
         try {
           await loadFolderListing(startPath);
         } catch (err) {
@@ -2046,12 +2077,15 @@
           state.returnToAutoAnnotate = false;
           refreshAutoAnnotateModal();
           autoAnnotateModal.classList.add("open");
+        } else if (state.returnToExport) {
+          state.returnToExport = false;
+          exportModal.classList.add("open");
         }
       }
 
-      document.getElementById("btnChooseFolder").onclick = () => openFolderModal("images", false);
-      document.getElementById("btnEmptyChooseFolder").onclick = () => openFolderModal("images", false);
-      document.getElementById("btnNcnnFolder").onclick = () => openFolderModal("ncnn", false);
+      document.getElementById("btnChooseFolder").onclick = () => openFolderModal("images", null);
+      document.getElementById("btnEmptyChooseFolder").onclick = () => openFolderModal("images", null);
+      document.getElementById("btnNcnnFolder").onclick = () => openFolderModal("ncnn", null);
       document.getElementById("btnCloseFolder").onclick = closeFolderModal;
       folderShowHidden.onchange = () => {
         loadFolderListing(folderPathInput.value.trim()).catch(err => showToast(err.message));
@@ -2103,6 +2137,10 @@
             } else {
               showToast(`Loaded NCNN model: ${state.ncnn.model_path}`);
             }
+          } else if (state.folderModalMode === "val") {
+            document.getElementById("exportValDirInput").value = chosenPath;
+            closeFolderModal();
+            showToast(`Validation folder selected: ${chosenPath}`);
           } else {
             const res = await api("/api/images-dir", {
               method: "POST",
@@ -2173,7 +2211,7 @@
         }
       }
 
-      document.getElementById("btnChooseNcnnFolder").onclick = () => openFolderModal("ncnn", true);
+      document.getElementById("btnChooseNcnnFolder").onclick = () => openFolderModal("ncnn", "autoAnnotate");
       document.getElementById("btnAutoAnnotate").onclick = async () => {
         if (state.dirty) await saveCurrentAnnotations(true);
         autoAnnotateResult.style.display = "none";
@@ -2227,14 +2265,34 @@
       const exportModal = document.getElementById("exportModal");
       const exportResult = document.getElementById("exportResult");
       const btnDownloadExportZip = document.getElementById("btnDownloadExportZip");
+      const exportValMode = document.getElementById("exportValMode");
+      const exportSplitOptions = document.getElementById("exportSplitOptions");
+      const exportExternalValRow = document.getElementById("exportExternalValRow");
+      const exportValDirInput = document.getElementById("exportValDirInput");
+
+      function updateExportValModeUI() {
+        const external = exportValMode.value === "external";
+        exportSplitOptions.style.display = external ? "none" : "block";
+        exportExternalValRow.style.display = external ? "flex" : "none";
+      }
+      exportValMode.onchange = updateExportValModeUI;
+      document.getElementById("btnBrowseValDir").onclick = () => openFolderModal("val", "export");
+
       document.getElementById("btnExport").onclick = async () => {
         if (state.dirty) await saveCurrentAnnotations(true);
         exportResult.style.display = "none";
         btnDownloadExportZip.style.display = "none";
+        updateExportValModeUI();
         exportModal.classList.add("open");
       };
       document.getElementById("btnCloseExport").onclick = () => exportModal.classList.remove("open");
       document.getElementById("btnRunExport").onclick = async () => {
+        const useExternalVal = exportValMode.value === "external";
+        const valDir = exportValDirInput.value.trim();
+        if (useExternalVal && !valDir) {
+          showToast("Please select a validation dataset folder");
+          return;
+        }
         try {
           const createZip = document.getElementById("exportCreateZip").checked;
           const res = await api("/api/export", {
@@ -2247,6 +2305,7 @@
               include_unlabeled: document.getElementById("exportIncludeUnlabeled").checked,
               create_zip: createZip,
               include_path: document.getElementById("exportIncludePath").checked,
+              val_dir: useExternalVal ? valDir : null,
             }),
           });
           exportResult.style.display = "block";
@@ -2254,6 +2313,7 @@
             `Exported successfully!\n` +
             `Train images: ${res.train_count} | Val images: ${res.val_count} | Boxes: ${res.total_boxes}\n` +
             `Classes (${res.nc})\n` +
+            (res.val_dir ? `Val source: ${res.val_dir}\n` : "") +
             `data.yaml: ${res.yaml_path}\n` +
             (res.zip_path ? `ZIP archive: ${res.zip_path}\n` : "") +
             `\nTrain command:\n` +

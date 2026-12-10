@@ -541,6 +541,157 @@ class AnnotationStore:
                 "mapping": {str(k): v for k, v in id_map.items() if k != v},
             }
 
+    def _read_external_val_classes(
+        self,
+        val_root: Path,
+        val_images_dir: Path,
+        val_labels_dir: Path,
+    ) -> list[str]:
+        """Read class names from classes.txt or data.yaml for an external validation folder."""
+        txt_candidates = [
+            val_root / "classes.txt",
+            val_images_dir / "classes.txt",
+            val_labels_dir / "classes.txt",
+        ]
+        for txt_path in txt_candidates:
+            if txt_path.is_file():
+                lines = [line.strip() for line in txt_path.read_text(encoding="utf-8", errors="ignore").splitlines()]
+                names = [line for line in lines if line]
+                if names:
+                    return names
+
+        yaml_candidates = [
+            val_root / "data.yaml",
+            val_root.parent / "data.yaml",
+            val_root.parent.parent / "data.yaml",
+        ]
+        for ypath in yaml_candidates:
+            if ypath.is_file():
+                loaded = yaml.safe_load(ypath.read_text(encoding="utf-8", errors="ignore")) or {}
+                raw_names = loaded.get("names") if isinstance(loaded, dict) else None
+                if isinstance(raw_names, list):
+                    names = [str(n).strip() for n in raw_names if str(n).strip()]
+                    if names:
+                        return names
+                if isinstance(raw_names, dict):
+                    pairs: list[tuple[int, str]] = []
+                    for k, v in raw_names.items():
+                        try:
+                            pairs.append((int(k), str(v).strip()))
+                        except (TypeError, ValueError):
+                            continue
+                    pairs.sort(key=lambda item: item[0])
+                    if pairs:
+                        max_idx = pairs[-1][0]
+                        ordered = [f"class_{i}" for i in range(max_idx + 1)]
+                        for idx, cname in pairs:
+                            if idx >= 0 and cname:
+                                ordered[idx] = cname
+                        return ordered
+        return []
+
+    def _collect_external_val_items(
+        self,
+        val_dir: Path,
+        include_empty: bool,
+        include_unlabeled: bool,
+    ) -> tuple[Path, list[tuple[str, list[YoloBox]]]]:
+        """Scan an external pre-labelled validation folder without modifying it."""
+        val_root = val_dir.expanduser().resolve()
+        if not val_root.exists():
+            raise ValueError(f"Validation directory does not exist: {val_root}")
+        if not val_root.is_dir():
+            raise ValueError(f"Validation path is not a directory: {val_root}")
+
+        if (val_root / "images").is_dir() and (val_root / "labels").is_dir():
+            val_images_dir = (val_root / "images").resolve()
+            val_labels_dir = (val_root / "labels").resolve()
+        elif val_root.name == "images" and (val_root.parent / "labels").is_dir():
+            val_images_dir = val_root
+            val_labels_dir = (val_root.parent / "labels").resolve()
+        elif (
+            val_root.parent.name == "images"
+            and (val_root.parent.parent / "labels" / val_root.name).is_dir()
+        ):
+            val_images_dir = val_root
+            val_labels_dir = (val_root.parent.parent / "labels" / val_root.name).resolve()
+        else:
+            val_images_dir = val_root
+            val_labels_dir = (val_root / "labels").resolve()
+
+        ext_classes = self._read_external_val_classes(val_root, val_images_dir, val_labels_dir)
+        train_class_lookup = {name.strip().lower(): idx for idx, name in enumerate(self._classes)}
+
+        found_rel: list[str] = []
+        for root, dirs, files in os.walk(val_images_dir):
+            root_path = Path(root)
+            filtered_dirs: list[str] = []
+            for d in sorted(dirs):
+                d_path = (root_path / d).resolve()
+                if d_path == val_labels_dir:
+                    continue
+                if d.startswith(".") or d in EXCLUDED_DIR_NAMES or d.startswith("yolo_dataset") or d.endswith("_ncnn_model") or d == "ncnn_model":
+                    continue
+                filtered_dirs.append(d)
+            dirs[:] = filtered_dirs
+            for filename in files:
+                fpath = root_path / filename
+                if fpath.suffix.lower() in IMAGE_EXTENSIONS:
+                    found_rel.append(fpath.relative_to(val_images_dir).as_posix())
+        found_rel.sort(key=_natural_sort_key)
+
+        val_items: list[tuple[str, list[YoloBox]]] = []
+        for rel_path in found_rel:
+            primary_lbl = val_labels_dir / Path(rel_path).with_suffix(".txt")
+            fallback_lbl = (val_images_dir / rel_path).with_suffix(".txt")
+            lbl_path = primary_lbl if primary_lbl.exists() else (fallback_lbl if fallback_lbl.exists() else None)
+            if lbl_path is None:
+                if include_unlabeled:
+                    val_items.append((rel_path, []))
+                continue
+
+            raw_boxes = parse_yolo_lines(lbl_path.read_text(encoding="utf-8", errors="ignore"))
+            if not raw_boxes:
+                if include_empty:
+                    val_items.append((rel_path, []))
+                continue
+
+            mapped_boxes: list[YoloBox] = []
+            for box in raw_boxes:
+                target_cid = box.class_id
+                if ext_classes:
+                    if not (0 <= box.class_id < len(ext_classes)):
+                        raise ValueError(
+                            f"Validation label '{rel_path}' references class_id {box.class_id}, "
+                            f"which is out of range for validation classes ({len(ext_classes)})"
+                        )
+                    cname = ext_classes[box.class_id]
+                    key = cname.strip().lower()
+                    if key not in train_class_lookup:
+                        raise ValueError(
+                            f"Validation class '{cname}' (in '{rel_path}') is not defined in training classes"
+                        )
+                    target_cid = train_class_lookup[key]
+                elif not (0 <= box.class_id < len(self._classes)):
+                    raise ValueError(
+                        f"Validation label '{rel_path}' references class_id {box.class_id}, "
+                        f"which is not in training classes (0..{max(0, len(self._classes) - 1)})"
+                    )
+                mapped_boxes.append(
+                    YoloBox(
+                        class_id=target_cid,
+                        xc=box.xc,
+                        yc=box.yc,
+                        w=box.w,
+                        h=box.h,
+                    )
+                )
+            val_items.append((rel_path, mapped_boxes))
+
+        if not val_items:
+            raise ValueError(f"No eligible validation images found in: {val_root}")
+        return val_images_dir, val_items
+
     def export_dataset(
         self,
         output_dir_name: str = "yolo_dataset",
@@ -550,6 +701,7 @@ class AnnotationStore:
         seed: int = 42,
         create_zip: bool = False,
         include_path: bool = False,
+        val_dir: Optional[Path] = None,
     ) -> dict[str, Any]:
         """Export an Ultralytics-ready train/val dataset with data.yaml."""
         clean_name = output_dir_name.strip() or "yolo_dataset"
@@ -559,7 +711,7 @@ class AnnotationStore:
         if out_dir == self.labels_dir:
             raise ValueError("Output directory cannot be the same as labels_dir")
 
-        if not (0.0 <= val_ratio < 1.0):
+        if val_dir is None and not (0.0 <= val_ratio < 1.0):
             raise ValueError("val_ratio must be in [0.0, 1.0)")
 
         with self._lock:
@@ -576,17 +728,30 @@ class AnnotationStore:
             if not eligible:
                 raise ValueError("No eligible images to export")
 
-            rng = random.Random(seed)
-            shuffled = list(eligible)
-            rng.shuffle(shuffled)
-
-            if len(shuffled) == 1 or val_ratio == 0.0:
-                val_count = 0
+            resolved_val_dir: Optional[Path] = None
+            val_images_root: Optional[Path] = None
+            if val_dir is not None:
+                resolved_val_dir = val_dir.expanduser().resolve()
+                if out_dir == resolved_val_dir or resolved_val_dir.is_relative_to(out_dir):
+                    raise ValueError("Output directory cannot overlap with validation directory")
+                val_images_root, val_items = self._collect_external_val_items(
+                    resolved_val_dir,
+                    include_empty=include_empty,
+                    include_unlabeled=include_unlabeled,
+                )
+                train_items = list(eligible)
             else:
-                val_count = max(1, min(len(shuffled) - 1, round(len(shuffled) * val_ratio)))
+                rng = random.Random(seed)
+                shuffled = list(eligible)
+                rng.shuffle(shuffled)
 
-            val_items = shuffled[:val_count]
-            train_items = shuffled[val_count:]
+                if len(shuffled) == 1 or val_ratio == 0.0:
+                    val_count = 0
+                else:
+                    val_count = max(1, min(len(shuffled) - 1, round(len(shuffled) * val_ratio)))
+
+                val_items = shuffled[:val_count]
+                train_items = shuffled[val_count:]
 
             if out_dir.exists():
                 shutil.rmtree(out_dir)
@@ -598,10 +763,18 @@ class AnnotationStore:
             total_boxes = 0
             used_names: dict[str, set[str]] = {"train": set(), "val": set()}
 
-            def _copy_split(items: list[tuple[str, list[YoloBox]]], split: str) -> None:
+            def _copy_split(
+                items: list[tuple[str, list[YoloBox]]],
+                split: str,
+                source_root: Optional[Path] = None,
+            ) -> None:
                 nonlocal total_boxes
                 for rel_path, boxes in items:
-                    src_img = self.resolve_image_path(rel_path)
+                    src_img = (
+                        (source_root / rel_path).resolve()
+                        if source_root is not None
+                        else self.resolve_image_path(rel_path)
+                    )
                     # Flatten safely with prefix if duplicate basenames exist in subfolders.
                     base_name = src_img.name
                     if base_name in used_names[split]:
@@ -616,7 +789,7 @@ class AnnotationStore:
                     total_boxes += len(boxes)
 
             _copy_split(train_items, "train")
-            _copy_split(val_items, "val")
+            _copy_split(val_items, "val", source_root=val_images_root)
 
             data_yaml: dict[str, Any] = {}
             if include_path:
@@ -653,6 +826,7 @@ class AnnotationStore:
                 "yaml_path": str(yaml_path),
                 "zip_path": str(zip_path) if zip_path is not None else None,
                 "zip_name": zip_path.name if zip_path is not None else None,
+                "val_dir": str(resolved_val_dir) if resolved_val_dir is not None else None,
                 "train_count": len(train_items),
                 "val_count": len(val_items),
                 "total_boxes": total_boxes,
@@ -954,6 +1128,10 @@ def create_app(
         include_unlabeled = bool(body.get("include_unlabeled", False))
         create_zip = bool(body.get("create_zip", False))
         include_path = bool(body.get("include_path", False))
+        val_dir_raw = body.get("val_dir")
+        val_dir: Optional[Path] = None
+        if isinstance(val_dir_raw, str) and val_dir_raw.strip():
+            val_dir = Path(val_dir_raw.strip())
         try:
             summary = store.export_dataset(
                 output_dir_name=output_dir,
@@ -963,6 +1141,7 @@ def create_app(
                 seed=seed,
                 create_zip=create_zip,
                 include_path=include_path,
+                val_dir=val_dir,
             )
         except ValueError as exc:
             return jsonify({"error": str(exc)}), 400
