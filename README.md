@@ -17,7 +17,7 @@ Everything—selecting your images folder, choosing an NCNN model folder, pre-an
   - Supports Ultralytics `YOLOv8`, `YOLO11`, and `YOLO26` NCNN exports.
   - **Review before export:** auto-annotation only writes editable `.txt` labels and never auto-exports.
 - **Class & Background Management:** Add, rename, filter, or delete classes, click **Load COCO 80** to load standard COCO classes with automatic label remapping, and mark negative images as **Empty BG (`E`)** (unreviewed images are excluded from export by default).
-- **Colab-Ready Export & ZIP Download:** Export `images/{train,val}`, `labels/{train,val}`, and `data.yaml` (without a hardcoded local `path:` by default), then download `yolo_dataset.zip` straight from the browser.
+- **Colab-Ready Export & ZIP Download:** Export `images/{train,val}`, `labels/{train,val}`, and `data.yaml` (without a hardcoded local `path:` by default), either by splitting the current dataset or by using a **separate pre-labelled validation folder** (with automatic class-name remapping), then download `yolo_dataset.zip` straight from the browser.
 
 ---
 
@@ -79,7 +79,9 @@ Your browser will open automatically at `http://127.0.0.1:5050`.
 
 ### 5. Export & download `.zip`
 1. Click **Export** in the top-right toolbar.
-2. Set your output folder name and **Validation Split Ratio** (e.g. `0.2`).
+2. Set your output folder name and choose **Validation Set Source**:
+   - **Split from current dataset:** Set the **Validation Split Ratio** (e.g. `0.2`) and random seed.
+   - **Separate pre-labelled folder:** Click **Browse...** (or paste a path) to pick an existing annotated validation folder (supports both standard YOLO `images/` + `labels/` folders and annotator workspaces, with automatic class-name remapping via `classes.txt` or `data.yaml`). All eligible images in your current workspace go to `train`, and the chosen folder's images/labels go to `val`.
 3. Leave **Also export as .zip archive** checked (and **Include local path in data.yaml** unchecked for Google Colab).
 4. Click **Export Dataset**, then click **Download ZIP** to save `yolo_dataset.zip`.
 
