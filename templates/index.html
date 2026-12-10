@@ -925,6 +925,8 @@
         folderModalMode: "images", // "images" | "ncnn" | "val"
         returnToAutoAnnotate: false,
         returnToExport: false,
+        imageLoadSeq: 0,
+        navigating: false,
       };
 
       // DOM elements
@@ -989,6 +991,7 @@
 
       async function api(url, opts = {}) {
         const res = await fetch(url, {
+          cache: "no-store",
           headers: { "Content-Type": "application/json" },
           ...opts,
         });
@@ -1214,6 +1217,9 @@
           if (status !== "all" && img.status !== status) return false;
           return true;
         });
+        state.currentIndex = state.currentImage
+          ? state.filteredImages.findIndex(i => i.path === state.currentImage.path)
+          : -1;
         renderImageList();
       }
 
@@ -1454,27 +1460,44 @@
       }
 
       async function selectImageByIndex(idx) {
+        if (state.navigating) return;
         if (idx < 0 || idx >= state.filteredImages.length) return;
-        if (state.dirty && chkAutoSave.checked) {
-          await saveCurrentAnnotations(true);
+        state.navigating = true;
+        try {
+          if (state.dirty) {
+            if (chkAutoSave.checked) {
+              const saved = await saveCurrentAnnotations(true);
+              if (!saved) return;
+            } else if (!confirm("You have unsaved annotations on this image. Discard changes?")) {
+              return;
+            }
+          }
+          state.currentIndex = idx;
+          state.currentImage = state.filteredImages[idx];
+          renderImageList();
+
+          const activeEl = imageListEl.querySelector(".img-item.active");
+          if (activeEl) activeEl.scrollIntoView({ block: "nearest" });
+
+          hudImage.textContent = `${state.currentImage.path} (${state.currentImage.width}×${state.currentImage.height})`;
+          emptyStage.style.display = "none";
+
+          const seq = ++state.imageLoadSeq;
+          const targetPath = state.currentImage.path;
+          const img = new Image();
+          img.onload = async () => {
+            if (seq !== state.imageLoadSeq || !state.currentImage || state.currentImage.path !== targetPath) {
+              return;
+            }
+            state.imgElement = img;
+            await loadAnnotationsForCurrent();
+            if (seq !== state.imageLoadSeq) return;
+            fitToScreen();
+          };
+          img.src = `/api/image/${encodePath(targetPath)}`;
+        } finally {
+          state.navigating = false;
         }
-        state.currentIndex = idx;
-        state.currentImage = state.filteredImages[idx];
-        renderImageList();
-
-        const activeEl = imageListEl.querySelector(".img-item.active");
-        if (activeEl) activeEl.scrollIntoView({ block: "nearest" });
-
-        hudImage.textContent = `${state.currentImage.path} (${state.currentImage.width}×${state.currentImage.height})`;
-        emptyStage.style.display = "none";
-
-        const img = new Image();
-        img.onload = async () => {
-          state.imgElement = img;
-          await loadAnnotationsForCurrent();
-          fitToScreen();
-        };
-        img.src = `/api/image/${encodePath(state.currentImage.path)}`;
       }
 
       function selectImageByPath(relPath) {
@@ -2425,6 +2448,25 @@
         if (e.code === "Space") {
           state.spacePressed = false;
           canvas.style.cursor = state.mode === "draw" ? "crosshair" : "default";
+        }
+      });
+
+      window.addEventListener("beforeunload", (e) => {
+        if (!state.dirty || !state.currentImage) return;
+        if (chkAutoSave.checked) {
+          clearTimeout(autoSaveTimer);
+          fetch(`/api/annotations/${encodePath(state.currentImage.path)}`, {
+            method: "PUT",
+            keepalive: true,
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              boxes: state.boxes,
+              mark_empty: state.boxes.length === 0 && state.markEmpty,
+            }),
+          }).catch(() => {});
+        } else {
+          e.preventDefault();
+          e.returnValue = "";
         }
       });
 
